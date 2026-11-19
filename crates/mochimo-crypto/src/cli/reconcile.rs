@@ -93,6 +93,10 @@ pub enum Outcome {
     RolledBack { index: u32 },
     /// The named account reconciles cleanly; there was nothing to move.
     NothingToReconcile(AccountStatus),
+    /// The named account is stored before it is funded: awaiting balance, not
+    /// diverged, with no move to acknowledge. It becomes an ordinary account
+    /// when the chain first shows it.
+    Awaiting,
     /// The named account is diverged and no advance was made. `target` is the
     /// index the live report names when it names one; `None` when advancing
     /// is not the remedy for this divergence (behind, unlocated, unreachable,
@@ -358,6 +362,31 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
         Direction::Advance => Outcome::NoAdvance { target },
         Direction::Rollback => Outcome::NoRollback { target },
     };
+
+    // An unresolved tag is a divergence for an account with history, but an
+    // answer for one stored before it is funded: key position 0, no
+    // reservation, and the chain's explicit *not found* is the awaiting
+    // partition, inferred by the same predicate the wallet's constructor
+    // uses. There is no move to acknowledge -- the account is not diverged --
+    // so the named refusal replaces the report, which would read as a fault.
+    if matches!(divergence, Divergence::TagUnresolved { .. }) {
+        let awaiting = match recon::access_for(store, tag, master) {
+            Ok(access) => recon::awaiting_balance_candidate(store, tag, &access),
+            // Unreachable in practice: the same call succeeded for every
+            // account above.
+            Err(d) => {
+                reviewed.reports.push(d);
+                reviewed.outcome = refused(None);
+                return Ok(reviewed);
+            }
+        };
+        if awaiting.is_some() {
+            reviewed.reports.retain(|r| r.tag() != *tag);
+            reviewed.outcome = Outcome::Awaiting;
+            return Ok(reviewed);
+        }
+    }
+
     let Some(ack) = Acknowledged::of(&divergence, direction) else {
         reviewed.outcome = refused(None);
         return Ok(reviewed);

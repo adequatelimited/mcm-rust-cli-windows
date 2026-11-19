@@ -302,8 +302,8 @@ pub fn orchestrate<T: Terminal>(
         return refused(nothing_was_created(format!(
             "a keystore already exists at {} (its {what} is present). Nothing was shown and \
              nothing was changed. `create` makes a new store: use a different --dir for one. To \
-             add an account to this store, run `restore --account N` against it; `address` \
-             lists what it holds.",
+             add an account to this store, run `add --account N` against it; `address` lists \
+             what it holds.",
             dir.display()
         )));
     }
@@ -476,9 +476,12 @@ fn created_text(dir: &Path, dest: &str, confirmed: Option<usize>) -> String {
         "\nThat destination is where funds are sent -- Base58 over the tag and its CRC16, the \
          form every Mochimo wallet takes. Give it to whoever is paying you.\n\nNext: `address` \
          with no argument prints it again, and `address <destination>` adds the 40-byte ledger \
-         address; both need no `--node` and work before this account has any funds. Every other \
-         command asks a node first, requires `--node`, and refuses until the account has been \
-         funded at least once.",
+         address; both need no `--node` and work before this account has any funds, as do \
+         `add --account N` and `balance` -- which lists this account as AWAITING BALANCE, \
+         counted as zero, until the chain first shows it. Sending funds to the destination is \
+         the whole of the activation. Every other command asks a node first, requires `--node`, \
+         and refuses this account with \"this account is awaiting balance\" until the chain has \
+         seen it at least once.",
     );
     out
 }

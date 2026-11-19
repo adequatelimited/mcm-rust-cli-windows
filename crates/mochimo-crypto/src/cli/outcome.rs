@@ -18,7 +18,7 @@ use crate::mesh::{codec, ChainTip, TxId};
 use crate::tx::wire::Destination;
 use crate::addr::{Address, Tag};
 use crate::recon::{AccountStatus, Divergence, RestoreFailure, RestoredAccount};
-use crate::wallet::{Settlement, StartupRefusal};
+use crate::wallet::{AwaitingBalance, Settlement, StartupRefusal};
 use crate::Error;
 
 use super::address::Held;
@@ -223,8 +223,12 @@ pub struct MempoolRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     // ---- the store, read ------------------------------------------------
-    /// Every account and what reconciliation made of it.
-    Balance { accounts: Vec<AccountLine> },
+    /// Every account and what reconciliation made of it, and every account
+    /// stored before it is funded.
+    Balance {
+        accounts: Vec<AccountLine>,
+        awaiting: Vec<AwaitingBalance>,
+    },
     /// Every account the store holds, from records alone.
     Accounts { held: Vec<Held> },
     /// One stored account's destination and current ledger address.
@@ -241,6 +245,15 @@ pub enum Outcome {
     },
 
     // ---- the store, written ---------------------------------------------
+    /// `add` stored an account before it is funded.
+    Added {
+        /// The account index the account was derived at.
+        account: u32,
+        /// The account's tag, as later commands address it.
+        tag: Tag,
+        /// The account's position-0 address, the one to fund.
+        address: Address,
+    },
     /// `restore` found the index on the chain.
     Restored {
         account: u32,

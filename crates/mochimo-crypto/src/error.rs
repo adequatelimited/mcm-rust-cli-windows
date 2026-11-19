@@ -251,6 +251,11 @@ pub enum Error {
     ReconciliationRefused {
         what: &'static str,
     },
+    /// An operation that would act on an account was asked of one stored
+    /// before it is funded: the chain has never explained it. Reading is
+    /// permitted — the address is how the account gets funded — but nothing
+    /// acts until the chain shows the account.
+    AwaitingBalance,
     /// An `OperatorAcknowledgement` does not name the tag and index the store
     /// is currently diverged by.
     AcknowledgementDoesNotMatch,
@@ -733,6 +738,15 @@ impl fmt::Display for Error {
                 "this account is not reconciled with the chain ({what}), so no spend operation \
                  on it is permitted. Read the divergence report and act on it; the wallet fails closed \
                  because the three causes of divergence have three different correct recoveries"
+            ),
+            Error::AwaitingBalance => f.write_str(
+                "this account is awaiting balance. It was stored before it was funded, and the \
+                 chain has not answered for it yet, so no operation can act on it: its key has \
+                 never signed from this store, and the chain's \"account not found\" cannot say \
+                 whether that is because the account is new or because it was emptied elsewhere. \
+                 Sending funds to the account's displayed address is the whole of the activation: \
+                 the next reconciliation that shows the account makes it an ordinary one, and \
+                 nothing needs to be flipped",
             ),
             Error::AcknowledgementDoesNotMatch => f.write_str(
                 "this acknowledgement does not name the divergence this store is in now. An \

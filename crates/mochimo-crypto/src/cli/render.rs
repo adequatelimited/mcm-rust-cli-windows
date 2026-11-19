@@ -19,6 +19,7 @@ use super::{
     Report,
 };
 use crate::recon::AccountStatus;
+use crate::wallet::AwaitingBalance;
 
 /// The note shown when the command upgraded the store's format version.
 fn upgrade(upgraded: Upgraded) -> String {
@@ -33,32 +34,61 @@ fn upgrade(upgraded: Upgraded) -> String {
     }
 }
 
-fn balance(accounts: &[AccountLine]) -> Report {
-    if accounts.is_empty() {
+fn balance(accounts: &[AccountLine], awaiting: &[AwaitingBalance]) -> Report {
+    if accounts.is_empty() && awaiting.is_empty() {
         return Report::ok("no accounts in this store.".into());
     }
     let mut out = String::new();
-    for AccountLine { tag, status } in accounts {
-        let state = state_of(status);
-        let dest = match destination(tag) {
-            Ok(d) => d,
-            Err(e) => return cannot_render(tag, &e),
-        };
-        out.push_str(&format!(
-            "{dest:<width$}  {:>20} nanoMCM spendable  index {}  {}\n",
-            status.balance(),
-            status.index().get(),
-            state,
-            width = crate::addr::TAG_BASE58_MAX_CHARS
-        ));
-        if let AccountStatus::SpendOutstanding {
-            spent_index,
-            reservation,
-            ..
-        } = status
-        {
-            out.push_str(&reservation_lines(*spent_index, reservation, "    "));
+    // Reconciled and awaiting accounts are merged in tag order, the store's
+    // own order; both arrive sorted, so a merge by tag keeps the whole list
+    // sorted.
+    let mut rows: Vec<Row<'_>> = Vec::with_capacity(accounts.len() + awaiting.len());
+    let mut rest = awaiting.iter().peekable();
+    for line in accounts {
+        while let Some(a) = rest.next_if(|a| a.tag < line.tag) {
+            rows.push(Row::Awaiting(a));
         }
+        rows.push(Row::Reconciled(line));
+    }
+    rows.extend(rest.map(Row::Awaiting));
+    for row in &rows {
+        match row {
+            Row::Awaiting(a) => match awaiting_line(a, &mut out) {
+                Ok(()) => {}
+                Err(report) => return report,
+            },
+            Row::Reconciled(AccountLine { tag, status }) => {
+                let state = state_of(status);
+                let dest = match destination(tag) {
+                    Ok(d) => d,
+                    Err(e) => return cannot_render(tag, &e),
+                };
+                out.push_str(&format!(
+                    "{dest:<width$}  {:>20} nanoMCM spendable  index {}  {}\n",
+                    status.balance(),
+                    status.index().get(),
+                    state,
+                    width = crate::addr::TAG_BASE58_MAX_CHARS
+                ));
+                if let AccountStatus::SpendOutstanding {
+                    spent_index,
+                    reservation,
+                    ..
+                } = status
+                {
+                    out.push_str(&reservation_lines(*spent_index, reservation, "    "));
+                }
+            }
+        }
+    }
+    if !awaiting.is_empty() {
+        out.push_str(
+            "\nAWAITING BALANCE: an account stored before it is funded. It is listed here, its \
+             address is printed by `address`, and it counts as zero until the chain first shows \
+             it. No operation can act on it: sending funds to its destination is the whole of \
+             the activation, and the wallet makes it an ordinary account on the next \
+             reconciliation that shows it.\n",
+        );
     }
     out.push_str(
         "\nEach figure is the SPENDABLE balance, the only one a send is laid out against. Staked \
@@ -68,11 +98,33 @@ fn balance(accounts: &[AccountLine]) -> Report {
     Report::ok(out)
 }
 
+/// One line of the balance listing: a reconciled account, or one awaiting
+/// balance. Only for the merge that keeps the listing in tag order.
+enum Row<'a> {
+    Reconciled(&'a AccountLine),
+    Awaiting(&'a AwaitingBalance),
+}
+
+/// One awaiting account's line, in the balance listing's shape: the
+/// destination, a zero balance, key position 0, and the state named.
+fn awaiting_line(a: &AwaitingBalance, out: &mut String) -> Result<(), Report> {
+    let dest = match destination(&a.tag) {
+        Ok(d) => d,
+        Err(e) => return Err(cannot_render(&a.tag, &e)),
+    };
+    out.push_str(&format!(
+        "{dest:<width$}  {:>20} nanoMCM spendable  index 0  awaiting balance\n",
+        0,
+        width = crate::addr::TAG_BASE58_MAX_CHARS
+    ));
+    Ok(())
+}
+
 fn accounts(held: &[super::address::Held]) -> Report {
     if held.is_empty() {
         return Report::ok(
-            "no accounts in this store. `create` makes one; `restore --account N` adds one the \
-             chain already knows."
+            "no accounts in this store. `create` makes one; `add --account N` stores one before \
+             it is funded; `restore --account N` adds one the chain already knows."
                 .into(),
         );
     }
@@ -117,7 +169,7 @@ pub fn render(decided: &Decided) -> Report {
 
 fn outcome(outcome: &Outcome) -> Report {
     match outcome {
-        Outcome::Balance { accounts: a } => balance(a),
+        Outcome::Balance { accounts: a, awaiting } => balance(a, awaiting),
         Outcome::Accounts { held } => accounts(held),
 
         Outcome::Address {
@@ -141,6 +193,27 @@ fn outcome(outcome: &Outcome) -> Report {
                 index.get()
             )),
         },
+
+        Outcome::Added { account, tag, address } => {
+            let dest = match destination(tag) {
+                Ok(d) => d,
+                Err(e) => return cannot_render(tag, &e),
+            };
+            Report::ok(format!(
+                "added account {account}\n  destination  {dest}\n  address      {}\n  index        0\n\
+                 \nAWAITING BALANCE: the account is stored and is listed by `balance` from now on, \
+                 but the chain has never answered for it, so nothing can act on it yet. Fund it by \
+                 sending any amount to the DESTINATION on the first indented line above -- the form \
+                 every Mochimo wallet takes. The indented `address` is the 40-byte entry the ledger \
+                 will hold; it is not a destination.\n\nNo node was asked and nothing here needs one: \
+                 `add` works offline and air-gapped, and so does `address`, which prints this \
+                 destination again. The first reconciliation that shows the account on the chain -- \
+                 `balance`, `status <destination>` -- makes it an ordinary account, and nothing needs \
+                 to be flipped. Until then every acting command refuses it with \"this account is \
+                 awaiting balance\".",
+                hex_bytes(address)
+            ))
+        }
 
         Outcome::Restored {
             account,
@@ -213,8 +286,8 @@ fn outcome(outcome: &Outcome) -> Report {
         Outcome::NoAccountToAddress { tag } => Report::refused(format!(
             "no account for the tag {} in this store -- that is the tag you named, in hex so it \
              cannot be mistaken for somewhere to send funds.\n  `create` makes an account; \
-             `restore --account N` adds one the chain already knows; `address` with no argument \
-             lists what is here.",
+             `add --account N` stores one before it is funded; `restore --account N` adds one the \
+             chain already knows; `address` with no argument lists what is here.",
             hex_bytes(tag)
         )),
 
@@ -1502,6 +1575,16 @@ fn reconciled(
     };
     match &reviewed.outcome {
         Reconcile::NotHeld => Report::refused(no_such_account(tag)),
+        Reconcile::Awaiting => Report::refused(format!(
+            "{report}account 0x{}: this account is awaiting balance. It was stored before it was \
+             funded, and the chain has not answered for it, so there is no divergence to \
+             acknowledge and nothing this command could move.{still}\n  Fund it by sending any \
+             amount to its destination -- `address 0x{}` prints it -- and the next \
+             reconciliation that shows the account makes it an ordinary one, with nothing to \
+             flip. Until then every acting command refuses it the same way.",
+            hex_bytes(tag),
+            hex_bytes(tag)
+        )),
         Reconcile::NothingToReconcile(_) => Report::refused(format!(
             "{report}account 0x{}: not diverged; there is nothing to reconcile.{still}",
             hex_bytes(tag)
@@ -1608,8 +1691,9 @@ fn discovered(sweep: &super::discover::Sweep) -> Report {
          The extent is 0..={to} because that is what was asked for: `discover --to N` searches \
          0..=N for any N from 1 to {}, and the number searched is on the first line so it can be \
          raised when it is too small. An index the node resolved is added to this store by \
-         `restore --account N`. An index you expected to see and do not is a reason to check the \
-         node and the seed, not a verdict.\n\n\
+         `restore --account N`; an index it did not can be stored unfunded by `add --account N`, \
+         which the next reconciliation promotes when the chain shows it. An index you expected \
+         to see and do not is a reason to check the node and the seed, not a verdict.\n\n\
          Nothing was written: no account was added, nothing reserved, nothing signed, and the \
          store is unchanged.",
         super::args::DISCOVER_MAX_TO

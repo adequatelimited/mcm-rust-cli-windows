@@ -843,6 +843,24 @@ mod census {
             evidence: "tty password:",
             floor: 4, // measured 4 prompts
         },
+        // --- The `add` command's store write, run end to end through the
+        // shipped binary under a pty ---
+        //
+        // The containment scan above allows `add`'s `.add(` in `src/cli/
+        // add.rs` as a text property; this row shows the shipped binary
+        // driving that path: two adds (the second on the default index),
+        // the duplicate refusal, and the unreachable-node refusal. The floor
+        // is the four prompts the run answers (three `add`s and one
+        // `balance`, each opening the store once); the test prints no other
+        // integer.
+        Row {
+            guard: "the_cli_cannot_reach_around_the_wallet",
+            target: "pty::add_on_a_real_pty_stores_an_account_before_it_is_funded",
+            bin: "cli",
+            tier: Tier::Executed,
+            evidence: "tty add:",
+            floor: 4, // measured 4 prompts
+        },
     ];
 
     /// Targets actually spawned this process, for the census's own report.
@@ -1431,8 +1449,8 @@ fn censused_rows_are_bound_to_live_guards() {
 
     let rows = census::ROWS;
     assert!(
-        rows.len() >= 25,
-        "the census table holds {} row(s); this tree's table holds 26, over 20 \
+        rows.len() >= 26,
+        "the census table holds {} row(s); this tree's table holds 27, over 20 \
          guards. A table that shrank is \
          guards that stopped being censused.",
         rows.len()
@@ -4099,11 +4117,19 @@ fn startup_refuses_to_start_on_index_divergence() {
     assert!(matches!(div3, D::IndexMismatch { found: CP::Unlocated { .. }, .. }), "{div3:?}");
     cases += 1;
 
-    // (4) the ledger has no entry for the tag
+    // (4) the ledger has no entry for the tag. The account sits past
+    // position 0 on purpose: at position 0 with no reservation the same
+    // chain answer is an *awaiting balance* account, which opens
+    // (`store_of_only_awaiting_accounts_opens_and_lists_them` in
+    // tests/recon.rs). A position past 0 keeps today's divergence, because
+    // the account has history here the chain does not show.
     let d4 = ScratchDir::new("i4-absent");
-    let ks = store(d4.path());
+    let mut ks = store(d4.path());
+    let _ = ks.persist_advance_to(&TAG, pos(1)).unwrap_or_else(|e| panic!("{e}"));
+    drop(ks);
+    let ks = reopen("I4 absent", d4.path()).result.unwrap_or_else(|e| panic!("{e}"));
     let refusal4 = W::open(ks, MC::new(Chain::new(&[(TAG, ChainState::Absent)])), Some(&m))
-        .expect_err("an absent tag must refuse");
+        .expect_err("an absent tag past position 0 must refuse");
     assert!(matches!(refusal4.diverged[0], D::TagUnresolved { .. }));
     cases += 1;
 
@@ -9598,16 +9624,17 @@ fn impl_block(code: &str, header: &str) -> String {
 ///   `persist_advance_to`, `persist_rollback_to`, `sign_spend`,
 ///   `resign_reserved`, or a raw signer port;
 /// * each store-writing name is permitted only in the pre-gate module that
-///   owns it: `add` in `create` and `restore`, `Keystore::create` in
-///   `create`, and `advance_after_operator_review` and
+///   owns it: `add` in `create`, `restore` and `add` (the account it writes
+///   is an ordinary record, and the wallet partitions it at open),
+///   `Keystore::create` in `create`, and `advance_after_operator_review` and
 ///   `rollback_after_operator_review` (the routes from a report to a moved
 ///   index) in `reconcile`;
-/// * every pre-gate module (`create`, `address`, `discover`, `restore`,
-///   `reconcile`) names no `Wallet`.
+/// * every pre-gate module (`create`, `add`, `address`, `discover`,
+///   `restore`, `reconcile`) names no `Wallet`.
 ///
 /// So no command holds a `Wallet` and a mutable store at once, and no
-/// command holding a mutable store signs. `restore` needs [`Keystore::add`],
-/// which `Wallet` does not expose.
+/// command holding a mutable store signs. `restore` and `add` need
+/// [`Keystore::add`], which `Wallet` does not expose.
 ///
 /// Needles use the method-call spelling `.name(`, since `persist_advance` is
 /// a prefix of `persist_advance_to`; positive controls assert each needle
@@ -9664,7 +9691,7 @@ fn the_cli_cannot_reach_around_the_wallet() {
     /// it is a free function in `recon` as well as a `Wallet` method, and
     /// either spelling outside `reconcile` is the defect.
     const STORE_WRITERS: [(&str, &[&str]); 4] = [
-        (".add(", &["src/cli/create.rs", "src/cli/restore.rs"]),
+        (".add(", &["src/cli/create.rs", "src/cli/restore.rs", "src/cli/add.rs"]),
         ("advance_after_operator_review(", &["src/cli/reconcile.rs"]),
         ("rollback_after_operator_review(", &["src/cli/reconcile.rs"]),
         ("Keystore::create", &["src/cli/create.rs"]),
@@ -9674,13 +9701,14 @@ fn the_cli_cannot_reach_around_the_wallet() {
     /// `Wallet` and no signer, so none holds a wallet and a mutable store at
     /// once, and its only store writes are those STORE_WRITERS permits.
     ///
-    /// `create` and `address` need no reconciled state; `restore` constructs
-    /// one; `reconcile` repairs one (through a function taking an
+    /// `create`, `add` and `address` need no reconciled state; `restore`
+    /// constructs one; `reconcile` repairs one (through a function taking an
     /// `OperatorAcknowledgement` built from a `Divergence`) and so cannot run
     /// behind a constructor that refuses that state; `discover` asks the node
     /// about tags the store does not hold.
-    const PRE_GATE: [&str; 5] = [
+    const PRE_GATE: [&str; 6] = [
         "src/cli/create.rs",
+        "src/cli/add.rs",
         "src/cli/address.rs",
         "src/cli/discover.rs",
         "src/cli/restore.rs",
@@ -9849,6 +9877,27 @@ fn the_cli_cannot_reach_around_the_wallet() {
                 );
             } else {
                 println!("  tty password: {PTY_PASSWORD} censused, the shared prompt reached a pty with stderr redirected");
+            }
+
+            // The `add` allow-list entry above is a text property too: it
+            // says `src/cli/add.rs` may name `.add(` and nothing else may.
+            // The thing that establishes the shipped binary actually drives
+            // that path -- storing an account before it is funded, the
+            // default and explicit indices, the duplicate refusal, and the
+            // unreachable node that still refuses to start -- is the pty
+            // harness.
+            const PTY_ADD: &str = "pty::add_on_a_real_pty_stores_an_account_before_it_is_funded";
+            if let Some(gap) = census::not_built_here(PTY_ADD) {
+                println!("  tty add: {gap}");
+            } else if let Err(why) = census::check("the_cli_cannot_reach_around_the_wallet", PTY_ADD) {
+                panic!(
+                    "{path}: the `add` store-writer allow-list is a text property and the \
+                     thing that establishes the command behind it works end to end is the pty \
+                     harness -- which is not running: {PTY_ADD} must be in tests/cli.rs, run, \
+                     pass and print `tty add:` with at least 4.\n{why}"
+                );
+            } else {
+                println!("  tty add: {PTY_ADD} censused, the shipped binary stored accounts before funding on a pty");
             }
         }
         if PRE_GATE.iter().any(|m| path.ends_with(m)) {

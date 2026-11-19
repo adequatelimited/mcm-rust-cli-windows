@@ -28,6 +28,7 @@
 //! * The retry artifact `send` prints is the only copy of the signed bytes.
 
 pub mod address;
+pub mod add;
 pub mod args;
 pub mod create;
 pub mod discover;
@@ -184,13 +185,16 @@ pub fn decide<M: Medium, T: Transport>(
         }
     };
     let master = master.as_ref();
-    // Commands that run without a `Wallet`: `Wallet::open` refuses a tag the
-    // ledger has never held (which `address` must serve) and a store with a
-    // divergence (which `status` and `reconcile` act on). `create` never
-    // reaches here.
+    // Commands that run without a `Wallet`: they write the store (`restore`
+    // and `add`), answer for accounts a store the wallet would refuse holds
+    // (`address`), or act on divergences and unresolved tags (`status` and
+    // `reconcile`). `create` never reaches here.
     match command {
         Command::Restore { account, scan_to } => {
             return before_the_gate(cmd_restore(store, &client, master, *account, *scan_to))
+        }
+        Command::Add { account } => {
+            return before_the_gate(cmd_add(store, master, *account))
         }
         Command::Address { tag, account } => {
             return before_the_gate(cmd_address(&store, tag.as_ref(), *account, master))
@@ -263,6 +267,7 @@ pub fn decide<M: Medium, T: Transport>(
     let standing = w.diverged().to_vec();
     let outcome = match command {
         Command::Restore { .. }
+        | Command::Add { .. }
         | Command::Address { .. }
         | Command::Discover { .. }
         | Command::Create { .. }
@@ -672,6 +677,42 @@ fn cmd_balance<M: Medium, T: Transport>(w: &Wallet<M, T>) -> Outcome {
                 status: status.clone(),
             })
             .collect(),
+        awaiting: w.awaiting_balance().to_vec(),
+    }
+}
+
+/// `add [--account N]`: derive account N from the store's master and store
+/// it, before it is funded. Needs no node.
+///
+/// The index defaults to the highest stored derived account index plus one.
+/// An account the store already holds is refused by tag before the write, so
+/// the page names it; the keystore's insert-only refusal is the backstop.
+fn cmd_add<M: Medium>(mut store: Keystore<M>, master: Option<&Secret<SEED_LEN>>, account: Option<u32>) -> Outcome {
+    let Some(m) = master else {
+        return Outcome::NoMasterSeed;
+    };
+    let index = match account {
+        Some(n) => n,
+        None => match add::next_account_index(&store) {
+            Ok(n) => n,
+            Err(e) => return Outcome::Failed(e),
+        },
+    };
+    // The pre-check names the stored account and its index; `Keystore::add`
+    // would refuse the same write with `Error::Exists`.
+    let tag = crate::derive::derive_account_tag(m, index);
+    match store.view(&tag) {
+        Ok(Some(view)) => return Outcome::AccountAlreadyStored { account: index, tag, index: view.wots_index },
+        Ok(None) => {}
+        Err(e) => return Outcome::Failed(e),
+    }
+    match add::add_account(&mut store, index, m) {
+        Ok(added) => Outcome::Added {
+            account: added.account,
+            tag: added.tag,
+            address: added.address,
+        },
+        Err(e) => Outcome::Failed(e),
     }
 }
 

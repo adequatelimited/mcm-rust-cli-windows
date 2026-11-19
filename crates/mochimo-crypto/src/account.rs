@@ -398,6 +398,16 @@ impl Account {
         }
     }
 
+    /// The account index a derived account was derived at; `None` for the
+    /// imported and SDK kinds, which carry no index. This is the index
+    /// [`Account::derive`] took, not a key position.
+    pub fn account_index(&self) -> Option<u32> {
+        match self.key {
+            KeyMaterial::Derived { account_index, .. } => Some(account_index),
+            KeyMaterial::Imported { .. } | KeyMaterial::Sdk { .. } => None,
+        }
+    }
+
     /// The current rotation position.
     pub fn wots_index(&self) -> WotsIndex {
         self.wots_index

@@ -227,6 +227,10 @@ pub struct AccountView {
     pub tag: Tag,
     pub kind: AccountKind,
     pub wots_index: WotsIndex,
+    /// The account index a derived account was derived at; `None` for the
+    /// imported and SDK kinds, which carry no index. This is the index
+    /// `Account::derive` took, not a key position.
+    pub account_index: Option<u32>,
     /// The open reservation, if one is open.
     pub pending: Option<Pending>,
     /// The last settled reservation, kept until the index moves: replaced by
@@ -790,6 +794,7 @@ impl<M: Medium> Keystore<M> {
             tag: *tag,
             kind: s.account.kind(),
             wots_index: s.account.wots_index(),
+            account_index: s.account.account_index(),
             pending: s.pending,
             settled: s.settled,
         }))
