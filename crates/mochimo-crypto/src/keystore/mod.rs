@@ -873,6 +873,30 @@ impl<M: Medium> Keystore<M> {
         Ok(slots.keys().copied().collect())
     }
 
+    /// The highest stored derived account index, from the records alone.
+    ///
+    /// Imported and SDK accounts carry no index and contribute none. `None`
+    /// when the store holds no derived account, in which case the next index
+    /// is 0.
+    ///
+    /// # Errors
+    ///
+    /// Any error the store raises reading its records.
+    pub fn highest_account_index(&self) -> Result<Option<u32>> {
+        let mut highest: Option<u32> = None;
+        for tag in self.tags()? {
+            if let Some(view) = self.view(&tag)? {
+                if let Some(n) = view.account_index {
+                    highest = Some(match highest {
+                        Some(h) if h >= n => h,
+                        _ => n,
+                    });
+                }
+            }
+        }
+        Ok(highest)
+    }
+
     /// The four steps, in order, and the only constructor of [`Durable`]. On
     /// any error the handle is poisoned and no further filesystem operation
     /// is performed, so the disk holds what the interrupted step left. On

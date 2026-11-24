@@ -685,8 +685,8 @@ fn cmd_balance<M: Medium, T: Transport>(w: &Wallet<M, T>) -> Outcome {
 /// it, before it is funded. Needs no node.
 ///
 /// The index defaults to the highest stored derived account index plus one.
-/// An account the store already holds is refused by tag before the write, so
-/// the page names it; the keystore's insert-only refusal is the backstop.
+/// The write path, duplicate pre-check included, is `add::add_derived`'s;
+/// this command only picks the index and shapes the outcome.
 fn cmd_add<M: Medium>(mut store: Keystore<M>, master: Option<&Secret<SEED_LEN>>, account: Option<u32>) -> Outcome {
     let Some(m) = master else {
         return Outcome::NoMasterSeed;
@@ -698,19 +698,16 @@ fn cmd_add<M: Medium>(mut store: Keystore<M>, master: Option<&Secret<SEED_LEN>>,
             Err(e) => return Outcome::Failed(e),
         },
     };
-    // The pre-check names the stored account and its index; `Keystore::add`
-    // would refuse the same write with `Error::Exists`.
-    let tag = crate::derive::derive_account_tag(m, index);
-    match store.view(&tag) {
-        Ok(Some(view)) => return Outcome::AccountAlreadyStored { account: index, tag, index: view.wots_index },
-        Ok(None) => {}
-        Err(e) => return Outcome::Failed(e),
-    }
-    match add::add_account(&mut store, index, m) {
-        Ok(added) => Outcome::Added {
-            account: added.account,
-            tag: added.tag,
-            address: added.address,
+    match add::add_derived(&mut store, index, m) {
+        Ok(add::Stored::Added(added)) => Outcome::Added(added),
+        Ok(add::Stored::AlreadyStored {
+            account,
+            tag,
+            index,
+        }) => Outcome::AccountAlreadyStored {
+            account,
+            tag,
+            index,
         },
         Err(e) => Outcome::Failed(e),
     }
@@ -851,7 +848,25 @@ fn cmd_status<M: Medium, T: Transport>(
     master: Option<&Secret<SEED_LEN>>,
     scan_to: Option<u32>,
 ) -> Outcome {
-    status_outcome(tag, reconcile::account_status(store, client, tag, master, scan_to))
+    let compared = reconcile::account_status(store, client, tag, master, scan_to);
+    // The one divergence an awaiting account can produce is a fresh
+    // "account not found" -- the same answer the wallet's partition reads as
+    // awaiting balance. When the record's shape confirms the candidate
+    // (`recon::awaiting_balance_candidate`: position 0, no reservation, no
+    // retained settled block), the page is the calm one, not the DIVERGED
+    // header `balance` does not print for this account either. An account
+    // funded since the store was last read gets a real answer here and
+    // never reaches this branch, and an access failure keeps the
+    // divergence, since an account whose keys cannot be derived is not one
+    // to calm down about.
+    if let Err(Divergence::TagUnresolved { .. }) = &compared {
+        if let Ok(access) = crate::recon::access_for(store, tag, master) {
+            if let Some(address) = crate::recon::awaiting_balance_candidate(store, tag, &access) {
+                return Outcome::StatusAwaiting { tag: *tag, address };
+            }
+        }
+    }
+    status_outcome(tag, compared)
 }
 
 /// The `status` outcome for a [`reconcile::account_status`] result, public

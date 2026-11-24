@@ -18,6 +18,7 @@ use super::{
     cannot_render, destination, hex_bytes, no_such_account, reservation_lines, state_of, Code,
     Report,
 };
+use crate::addr::Tag;
 use crate::recon::AccountStatus;
 use crate::wallet::AwaitingBalance;
 
@@ -53,23 +54,21 @@ fn balance(accounts: &[AccountLine], awaiting: &[AwaitingBalance]) -> Report {
     rows.extend(rest.map(Row::Awaiting));
     for row in &rows {
         match row {
-            Row::Awaiting(a) => match awaiting_line(a, &mut out) {
+            Row::Awaiting(a) => match balance_row(&mut out, &a.tag, 0, 0, "awaiting balance") {
                 Ok(()) => {}
                 Err(report) => return report,
             },
             Row::Reconciled(AccountLine { tag, status }) => {
-                let state = state_of(status);
-                let dest = match destination(tag) {
-                    Ok(d) => d,
-                    Err(e) => return cannot_render(tag, &e),
-                };
-                out.push_str(&format!(
-                    "{dest:<width$}  {:>20} nanoMCM spendable  index {}  {}\n",
+                match balance_row(
+                    &mut out,
+                    tag,
                     status.balance(),
                     status.index().get(),
-                    state,
-                    width = crate::addr::TAG_BASE58_MAX_CHARS
-                ));
+                    &state_of(status),
+                ) {
+                    Ok(()) => {}
+                    Err(report) => return report,
+                }
                 if let AccountStatus::SpendOutstanding {
                     spent_index,
                     reservation,
@@ -105,16 +104,24 @@ enum Row<'a> {
     Awaiting(&'a AwaitingBalance),
 }
 
-/// One awaiting account's line, in the balance listing's shape: the
-/// destination, a zero balance, key position 0, and the state named.
-fn awaiting_line(a: &AwaitingBalance, out: &mut String) -> Result<(), Report> {
-    let dest = match destination(&a.tag) {
+/// One row of the balance listing, shared by reconciled and awaiting
+/// accounts: the destination, the spendable balance in nanoMCM, the key
+/// position and the state. The two kinds of row differ only in the state
+/// and in the figures an awaiting account always carries (zero, at
+/// position 0).
+fn balance_row(
+    out: &mut String,
+    tag: &Tag,
+    balance: u64,
+    index: u32,
+    state: &str,
+) -> Result<(), Report> {
+    let dest = match destination(tag) {
         Ok(d) => d,
-        Err(e) => return Err(cannot_render(&a.tag, &e)),
+        Err(e) => return Err(cannot_render(tag, &e)),
     };
     out.push_str(&format!(
-        "{dest:<width$}  {:>20} nanoMCM spendable  index 0  awaiting balance\n",
-        0,
+        "{dest:<width$}  {balance:>20} nanoMCM spendable  index {index}  {state}\n",
         width = crate::addr::TAG_BASE58_MAX_CHARS
     ));
     Ok(())
@@ -194,13 +201,13 @@ fn outcome(outcome: &Outcome) -> Report {
             )),
         },
 
-        Outcome::Added { account, tag, address } => {
-            let dest = match destination(tag) {
+        Outcome::Added(added) => {
+            let dest = match destination(&added.tag) {
                 Ok(d) => d,
-                Err(e) => return cannot_render(tag, &e),
+                Err(e) => return cannot_render(&added.tag, &e),
             };
             Report::ok(format!(
-                "added account {account}\n  destination  {dest}\n  address      {}\n  index        0\n\
+                "added account {}\n  destination  {dest}\n  address      {}\n  index        0\n\
                  \nAWAITING BALANCE: the account is stored and is listed by `balance` from now on, \
                  but the chain has never answered for it, so nothing can act on it yet. Fund it by \
                  sending any amount to the DESTINATION on the first indented line above -- the form \
@@ -211,7 +218,8 @@ fn outcome(outcome: &Outcome) -> Report {
                  `balance`, `status <destination>` -- makes it an ordinary account, and nothing needs \
                  to be flipped. Until then every acting command refuses it with \"this account is \
                  awaiting balance\".",
-                hex_bytes(address)
+                added.account,
+                hex_bytes(&added.address)
             ))
         }
 
@@ -397,6 +405,21 @@ fn outcome(outcome: &Outcome) -> Report {
         )),
 
         Outcome::Status { tag, status } => status_page(tag, status),
+        Outcome::StatusAwaiting { tag, address } => match destination(tag) {
+            Err(e) => cannot_render(tag, &e),
+            Ok(dest) => Report::ok(format!(
+                "{dest}\n  state    AWAITING BALANCE -- the account is stored and is listed by \
+                 `balance`, but the chain has never answered for it, so nothing can act on it \
+                 yet. This page asked the chain just now, and \"account not found\" is the \
+                 answer the wallet's own partition reads as awaiting.\n  address  {}\n\nFund it \
+                 by sending any amount to the DESTINATION on the first line -- the form every \
+                 Mochimo wallet takes. The indented `address` is the 40-byte entry the ledger \
+                 will hold; it is not a destination. The first reconciliation that shows the \
+                 account on the chain makes it an ordinary account, and nothing needs to be \
+                 flipped.",
+                hex_bytes(address)
+            )),
+        },
         Outcome::StatusDiverged { tag, divergence } => match destination(tag) {
             Err(e) => cannot_render(tag, &e),
             Ok(dest) => Report::ok(format!(

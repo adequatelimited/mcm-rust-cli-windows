@@ -266,7 +266,7 @@ Must match the pending spend **exactly** (every destination, every amount, fee, 
 Read-only. They **open no store and ask no password**, so they work with no wallet on this machine at all; `--dir` is still required and is not touched. `--count` runs 1–100 and defaults to 5 — outside that window the Mesh quietly answers with its own default of ten rows, so a count it would ignore is refused here instead. `recent-transactions --from M` skips the M newest rows to read further back; a page with more after it names the `--from` that reads them, and since new rows arrive at the newest end, a later page can repeat a row that landed in between but never skips one. `block 0` is refused too: the Mesh serves index 0 as the *current* block, not as genesis. Each page names the endpoint it read, because `/block` and `/search/transactions` render the same transaction differently and neither is wrong (see below).
 
 **`status`**  
-First tool when something looks wrong. It **reports** divergence instead of refusing the account.
+First tool when something looks wrong. It **reports** divergence instead of refusing the account. For an account stored before it is funded, the fresh "account not found" answer is rendered as the calm awaiting page — destination, position-0 address, the awaiting note — not as a divergence report.
 
 **`reconcile`**  
 Only after you have read a divergence report and understand it. `--advance-to N` is checked against the chain; it is not blindly trusted. `--rollback-to N` moves an account back to the index the chain shows behind this store, after you answer `yes` to its warning: the key at that index has signed before and signs again on the next spend, so wait first if the network may still settle.

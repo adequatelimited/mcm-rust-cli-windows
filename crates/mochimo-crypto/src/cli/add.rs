@@ -27,7 +27,7 @@
 //!
 //! An account the store already holds, by tag — the keystore's insert-only
 //! behavior (`Error::Exists`), which is also the backstop behind the
-//! friendlier pre-check the command layer makes. A derived account cannot be
+//! friendlier pre-check [`add_derived`] makes. A derived account cannot be
 //! added twice without being the same key stream, so the tag check is the
 //! whole of the duplicate story. A store with no master seed is refused: an
 //! account must be derivable to be added, and `import` is the route for key
@@ -51,39 +51,66 @@ pub struct Added {
     pub address: Address,
 }
 
-/// The highest stored derived account index, from the records alone.
+/// What `add` did with the index it was given.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stored {
+    /// The store already held the derived tag, so nothing was written.
+    /// `index` is the key position the stored record sits at, for the page
+    /// that names it.
+    AlreadyStored {
+        /// The index `add` was asked for.
+        account: u32,
+        /// The stored account's tag.
+        tag: Tag,
+        /// The key position the stored record sits at.
+        index: WotsIndex,
+    },
+    /// A new account was written; see [`Added`].
+    Added(Added),
+}
+
+/// The whole of `add`'s write path: the cheap tag pre-check that names an
+/// already-stored account for the page, then the derive and the write.
 ///
-/// Reads every account's view; imported and SDK accounts carry no index and
-/// contribute none. `None` when the store holds no derived account, in which
-/// case the next index is 0.
+/// The pre-check derives only the tag ([`crate::derive::derive_account_tag`],
+/// a hash over the first key), so a refused `add` never pays for the full
+/// account derivation. [`Keystore::add`] remains the backstop: it is
+/// insert-only, and the pre-check only makes the refusal name the record.
 ///
 /// # Errors
 ///
-/// Any error the store raises reading its records.
-fn highest_stored_account_index<M: Medium>(store: &Keystore<M>) -> Result<Option<u32>> {
-    let mut highest: Option<u32> = None;
-    for tag in store.tags()? {
-        if let Some(view) = store.view(&tag)? {
-            if let Some(n) = view.account_index {
-                highest = Some(match highest {
-                    Some(h) if h >= n => h,
-                    _ => n,
-                });
-            }
-        }
+/// [`Error::Exists`] for an account the store already holds, should the
+/// pre-check and the write race the store's contents between them; the
+/// store's other refusals for a store that cannot be written or a record
+/// whose identity the master does not reproduce.
+pub fn add_derived<M: Medium>(
+    store: &mut Keystore<M>,
+    account_index: u32,
+    master: &Secret<SEED_LEN>,
+) -> Result<Stored> {
+    let tag = crate::derive::derive_account_tag(master, account_index);
+    match store.view(&tag) {
+        Ok(Some(view)) => Ok(Stored::AlreadyStored {
+            account: account_index,
+            tag,
+            index: view.wots_index,
+        }),
+        Ok(None) => Ok(Stored::Added(add_account(store, account_index, master)?)),
+        Err(e) => Err(e),
     }
-    Ok(highest)
 }
 
 /// The account index `add` derives when none was named: the highest stored
-/// derived account index plus one, or 0 for a store with none.
+/// derived account index plus one, or 0 for a store with none. The scan
+/// behind "highest stored" is the keystore's own
+/// ([`Keystore::highest_account_index`]); this function is only the policy.
 ///
 /// # Errors
 ///
 /// [`Error::Range`] when the highest stored index is `u32::MAX`, which has
 /// no successor.
 pub fn next_account_index<M: Medium>(store: &Keystore<M>) -> Result<u32> {
-    match highest_stored_account_index(store)? {
+    match store.highest_account_index()? {
         None => Ok(0),
         Some(h) => h.checked_add(1).ok_or(Error::Range {
             what: "account index",
@@ -97,9 +124,9 @@ pub fn next_account_index<M: Medium>(store: &Keystore<M>) -> Result<u32> {
 /// Derive account `account` from `master` and store it, before it is funded.
 ///
 /// The write is [`Keystore::add`]'s, insert-only: it refuses a tag, an
-/// imported root or a key stream the store already holds. The command
-/// layer's pre-check names the already-stored account for the page; the
-/// store's own refusal is the backstop behind it.
+/// imported root or a key stream the store already holds. [`add_derived`]'s
+/// pre-check names the already-stored account for the page; the store's own
+/// refusal is the backstop behind it.
 ///
 /// # Errors
 ///

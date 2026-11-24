@@ -476,6 +476,19 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
         }
     }
 
+    /// Refuse when `tag` is awaiting balance, for the operations that must
+    /// admit a diverged account and so cannot use
+    /// [`Self::require_operable`]: settling, which acts on a reservation an
+    /// awaiting account does not have, and acknowledged advance, which
+    /// exists to act on a divergence an awaiting account does not have
+    /// either. The named refusal is the whole of the gate.
+    fn require_not_awaiting(&self, tag: &Tag) -> Result<()> {
+        if self.is_awaiting_balance(tag) {
+            return Err(Error::AwaitingBalance);
+        }
+        Ok(())
+    }
+
     /// Refuse when `tag` is an account no operation may act on: one this
     /// wallet could not explain, or one still awaiting balance.
     ///
@@ -483,9 +496,7 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
     /// made at open rather than asking the chain again, so an account that
     /// diverged or was awaiting at open stays so for this wallet's life.
     fn require_operable(&self, tag: &Tag) -> Result<()> {
-        if self.is_awaiting_balance(tag) {
-            return Err(Error::AwaitingBalance);
-        }
+        self.require_not_awaiting(tag)?;
         self.require_reconciled(tag)
     }
 
@@ -703,9 +714,7 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
         // account is not gated: the reconciliation below refuses on what it
         // finds, and an account that was absent at open and has since been
         // paid can settle without reopening the wallet.
-        if self.is_awaiting_balance(tag) {
-            return Err(Error::AwaitingBalance);
-        }
+        self.require_not_awaiting(tag)?;
         match recon::reconcile_account(&self.store, &self.client, tag, access) {
             Ok(AccountStatus::SpendLanded {
                 spent_index,
@@ -888,9 +897,7 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
         // `recon` re-derives and re-compares before it writes. The partition
         // is not updated; the account stays diverged until the wallet is
         // reopened.
-        if self.is_awaiting_balance(tag) {
-            return Err(Error::AwaitingBalance);
-        }
+        self.require_not_awaiting(tag)?;
         recon::advance_after_operator_review(
             &mut self.store,
             &self.client,

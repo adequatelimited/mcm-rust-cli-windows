@@ -246,14 +246,7 @@ pub enum Outcome {
 
     // ---- the store, written ---------------------------------------------
     /// `add` stored an account before it is funded.
-    Added {
-        /// The account index the account was derived at.
-        account: u32,
-        /// The account's tag, as later commands address it.
-        tag: Tag,
-        /// The account's position-0 address, the one to fund.
-        address: Address,
-    },
+    Added(super::add::Added),
     /// `restore` found the index on the chain.
     Restored {
         account: u32,
@@ -302,6 +295,11 @@ pub enum Outcome {
     // ---- one account, and the whole store, reconciled now ---------------
     /// `status` compared one account against the chain and got an answer.
     Status { tag: Tag, status: AccountStatus },
+    /// `status` on an account stored before it is funded: the chain's fresh
+    /// answer is still "account not found", and the record's shape makes it
+    /// awaiting balance. The page is the calm one; the position-0 address is
+    /// how the account gets funded.
+    StatusAwaiting { tag: Tag, address: Address },
     /// `status` found a divergence. This answers the question rather than
     /// refusing the command, so it exits 0 with the same report a refusal
     /// prints.
