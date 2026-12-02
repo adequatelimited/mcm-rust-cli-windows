@@ -517,20 +517,21 @@ impl fmt::Display for Error {
                 if version_arm && got > supported {
                     write!(
                         f,
-                        "keystore snapshot is format version {got}; this build reads versions {} \
-                         and {supported} and writes version {supported}. A version this build does \
-                         not read is not damage: a NEWER build of this wallet wrote this store. Open \
-                         it with a build at least that new, and do not rewrite it or re-add its \
-                         accounts elsewhere -- a reservation open in it can be re-signed only from \
-                         it.",
-                        crate::keystore::format::V3_VERSION
+                        "keystore snapshot is format version {got}; this build reads versions {}, \
+                         {} and {supported} and writes version {supported}. A version this build \
+                         does not read is not damage: a NEWER build of this wallet wrote this \
+                         store. Open it with a build at least that new, and do not rewrite it or \
+                         re-add its accounts elsewhere -- a reservation open in it can be \
+                         re-signed only from it.",
+                        crate::keystore::format::V3_VERSION,
+                        crate::keystore::format::V4_VERSION
                     )?;
                 } else if version_arm {
                     write!(
                         f,
                         "keystore snapshot is format version {got}; this build reads version \
-                         {supported} (and reads a version-3 store, re-sealing it as version \
-                         {supported} on its first write). A version this \
+                         {supported} (and reads a version-3 or version-4 store, re-sealing it as \
+                         version {supported} on its first write). A version this \
                          build does not read is not damage: an older store is migrated by \
                          re-adding its accounts into a FRESH directory (from the master seed, and \
                          from each imported account's root and first address), never by rewriting \

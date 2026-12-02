@@ -909,6 +909,34 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
         )
     }
 
+    /// Store one value in the wallet-scoped metadata, encrypted inside the
+    /// keystore image, as one ordinary commit.
+    ///
+    /// A mirror of [`Keystore::set_wallet_meta`], and a one-line delegation
+    /// to it. The mirror exists because a live session owns the keystore by
+    /// value: without it, every metadata edit would cost take-store plus a
+    /// full re-reconciliation of every account over the network. It touches
+    /// no reconciled session state, so a mid-session write cannot desync the
+    /// accounts view.
+    pub fn set_wallet_meta(&mut self, name: &str, value: &[u8]) -> Result<crate::keystore::Durable> {
+        self.store.set_wallet_meta(name, value)
+    }
+
+    /// Remove one name from the wallet-scoped metadata, as one ordinary
+    /// commit. Removing an absent but rule-conforming name succeeds and does
+    /// nothing. A mirror of [`Keystore::remove_wallet_meta`]; touches no
+    /// reconciled session state.
+    pub fn remove_wallet_meta(&mut self, name: &str) -> Result<()> {
+        self.store.remove_wallet_meta(name)
+    }
+
+    /// The value stored under one wallet-metadata name, if any. A mirror of
+    /// [`Keystore::wallet_meta_value`]; rendering and editing use one access
+    /// path through the open session.
+    pub fn wallet_meta_value(&self, name: &str) -> Result<Option<&[u8]>> {
+        self.store.wallet_meta_value(name)
+    }
+
     /// Split the wallet into its store and client. The returned keystore is
     /// no longer covered by the reconciliation gate.
     pub fn into_parts(self) -> (Keystore<M>, MeshClient<T>) {

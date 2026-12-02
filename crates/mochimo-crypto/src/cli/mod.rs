@@ -613,7 +613,8 @@ fn reservation_lines(spent_index: WotsIndex, reservation: &Reservation, indent: 
             "{indent}reserved figures  not recorded: this reservation was written under format \
              version 3, which carried neither the balance nor the block-to-live. Whether the \
              artifact can still be accepted cannot be told from this store; the next write \
-             re-seals the store as version 4 with the figures declared absent.\n"
+             re-seals the store as version {} with the figures declared absent.\n",
+            crate::keystore::format::VERSION
         )),
         Reservation::Recorded(d) => {
             let b = d.figures.reserved_balance;

@@ -455,6 +455,56 @@ fn a_wallet_opens_when_every_account_reconciles() {
     }
 }
 
+/// A metadata write through the open wallet session is a local commit: the
+/// session stays usable, the accounts view is exactly what open produced,
+/// and a reopen sees the value.
+///
+/// The mirrors exist because a live session owns the keystore by value:
+/// without them, every metadata edit would cost take-store plus a full
+/// re-reconciliation over the network. This test holds the session open
+/// across a write and a remove and checks that nothing reconciled moved.
+#[test]
+fn a_mid_session_meta_write_is_a_local_commit_that_leaves_the_session_usable() {
+    let (dir, ks) = store("meta-mirror");
+    let client = MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 9_000))]));
+    let m = master();
+    let mut w = Wallet::open(ks, client, Some(&m)).unwrap_or_else(|e| panic!("{e}"));
+    let accounts_before = w.accounts().to_vec();
+    assert_eq!(
+        w.wallet_meta_value("app.example.labels").unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "a fresh store read a metadata value"
+    );
+
+    // Write through the mirror; read through the same session.
+    let _durable = w
+        .set_wallet_meta("app.example.labels", br#"{"1":"Savings"}"#)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        w.wallet_meta_value("app.example.labels").unwrap_or_else(|e| panic!("{e}")),
+        Some(&br#"{"1":"Savings"}"#[..]),
+        "the value did not read back through the writing session"
+    );
+
+    // The accounts view is exactly what open produced, and the session still
+    // reconciles: the write touched no reconciled session state.
+    assert_eq!(w.accounts(), &accounts_before[..], "the accounts view moved under a metadata write");
+    let status = w.status(&TAG, &access(&m)).unwrap_or_else(|d| panic!("{d:?}"));
+    assert!(
+        matches!(status, AccountStatus::InSync { .. }),
+        "the session stopped reconciling after a metadata write: {status:?}"
+    );
+
+    // Remove through the mirror; a reopen of the store sees the removal.
+    w.remove_wallet_meta("app.example.labels").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(w.wallet_meta_value("app.example.labels").unwrap(), None);
+    let (store, _client) = w.into_parts();
+    drop(store);
+    let reopened = reopen("meta-mirror reopen", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(reopened.wallet_meta_value("app.example.labels").unwrap(), None);
+    println!("  meta mirrors: mid-session write and remove are local commits; the accounts view and reconciliation are untouched");
+}
+
 /// Every refusal path the constructor has, each by its own variant. Four go
 /// through `Wallet::open`; the unlocatable-address case goes through the
 /// reconciler `open` calls, at a small ceiling.

@@ -10,7 +10,7 @@ This document describes the wallet as it ships. Every numeric claim that a fixtu
 2. [Addresses and tags](#addresses-and-tags)
 3. [Transactions](#transactions)
 4. [Seed derivation and mnemonic](#seed-derivation-and-mnemonic)
-5. [The keystore file (format version 4)](#the-keystore-file-format-version-4)
+5. [The keystore file (format version 5)](#the-keystore-file-format-version-5)
 6. [Reservation, signing and reconciliation](#reservation-signing-and-reconciliation)
 7. [The Mesh API client and the command-line wallet](#the-mesh-api-client-and-the-command-line-wallet)
 8. [Invariants](#invariants)
@@ -842,7 +842,7 @@ The export is the **browser extension's**, not this wallet's. Its `toPhrase` has
 
 The *entropy* round trips; the *seed* does not (group F).
 
-**This wallet has no export, and keeps nothing a phrase could be rebuilt from.** The store holds the 32-byte master seed and the per-account records tabulated in [The keystore file](#the-keystore-file-format-version-4); there is no entropy field in the body header or in a record, and `create` uses the entropy it draws only to make the words, derives the seed from the phrase itself, and passes the entropy on to nothing — it lives in a `ZeroizeOnDrop` value that is overwritten when the command returns. No command in [The command line](#the-command-line) reads a phrase out. `mnemonic::phrase_from_seed_as_entropy` is on the library surface only so that `F-create-not-inverse` can pin that it and `master_seed_from_phrase` are not inverses; its only caller is the harness that replays that vector. **The twenty-four words are the operator's own copy, and the store cannot reproduce them**, which `create` says when it shows them.
+**This wallet has no export, and keeps nothing a phrase could be rebuilt from.** The store holds the 32-byte master seed and the per-account records tabulated in [The keystore file](#the-keystore-file-format-version-5); there is no entropy field in the body header or in a record, and `create` uses the entropy it draws only to make the words, derives the seed from the phrase itself, and passes the entropy on to nothing — it lives in a `ZeroizeOnDrop` value that is overwritten when the command returns. No command in [The command line](#the-command-line) reads a phrase out. `mnemonic::phrase_from_seed_as_entropy` is on the library surface only so that `F-create-not-inverse` can pin that it and `master_seed_from_phrase` are not inverses; its only caller is the harness that replays that vector. **The twenty-four words are the operator's own copy, and the store cannot reproduce them**, which `create` says when it shows them.
 
 ### Pinned values (group F)
 
@@ -915,7 +915,7 @@ The `componentsGenerator` scheme is present but dead on this path: it re-reads s
 
 ---
 
-## The keystore file (format version 4)
+## The keystore file (format version 5)
 
 A keystore is a directory holding three files:
 
@@ -936,8 +936,8 @@ No fixture group covers this file. The fixture corpus pins protocol bytes; the k
 | region | offset | length | encrypted |
 | --- | --- | --- | --- |
 | plaintext header | 0 | 51 | no — and it is the AEAD's additional authenticated data |
-| ciphertext | 51 | `45 + 195 * count` | yes |
-| AEAD tag | `51 + 45 + 195 * count` | 16 | n/a |
+| ciphertext | 51 | `45 + 195 * count`, then an optional wallet-meta section ([The wallet-scoped metadata](#the-wallet-scoped-metadata-version-5)) | yes |
+| AEAD tag | `51 + 45 + 195 * count` plus the wallet-meta section's length, when one is present | 16 | n/a |
 
 The AEAD is ChaCha20-Poly1305, which is a stream cipher with a detached tag, so the ciphertext is exactly as long as the plaintext it covers. The tag is Poly1305 over the ciphertext with all 51 header bytes as associated data.
 
@@ -946,7 +946,7 @@ The AEAD is ChaCha20-Poly1305, which is a stream cipher with a detached tag, so 
 | field | offset | width | value |
 | --- | --- | --- | --- |
 | `magic` | 0 | 8 | ASCII `MCMKSTOR` |
-| `version` | 8 | 2 | u16, `4` for what this build writes |
+| `version` | 8 | 2 | u16, `5` for what this build writes |
 | `kdf_id` | 10 | 1 | u8, `1` = Argon2id version 0x13 |
 | `m_cost_kib` | 11 | 4 | u32, Argon2 memory cost in KiB |
 | `t_cost` | 15 | 4 | u32, Argon2 passes |
@@ -1000,7 +1000,7 @@ The decrypted body is a 45-byte body header followed by `count` records.
 | `master_present` | 12 | 1 | 0 or 1 |
 | `master` | 13 | 32 | the master seed; enforced all-zero when `master_present == 0` |
 
-Records begin at body offset 45 (image offset 96), are 195 bytes each, and are sorted by tag strictly ascending with no duplicates.
+Records begin at body offset 45 (image offset 96), are 195 bytes each, and are sorted by tag strictly ascending with no duplicates. In a version-5 image they are followed by an optional wallet-scoped metadata section, described in its own subsection below; in versions 3 and 4 nothing follows the records.
 
 ### The record (195 bytes)
 
@@ -1043,6 +1043,39 @@ A record can never hold an open and a settled block at once: there is one state 
 
 Nothing on the signing path reads the figures. Re-signing a reserved key takes only `spent_index` and `digest` from the record.
 
+### The wallet-scoped metadata (version 5)
+
+Version 5 adds one wallet-scoped metadata space inside the sealed image. It exists for the GUI wallet, which wants to keep presentation data such as account labels where one password protects it and where moving, copying or backing up the store carries it along, instead of in a cleartext file beside the store. The library stores what affects wallet correctness and opaque-carries what one consumer owns: values are bytes the library never interprets, validates or prunes, so a consumer's document format can evolve without a library release, and every consumer handles its own dangling references inside its own document. There are no metadata commands in the command line: the CLI stays about accounts and money.
+
+**Layout.** The section rides the AEAD body, after the records, so it is encrypted by construction — one password protects it, and the metadata travels inside the single store file. A section is at most 65,536 bytes, its count word included, and is omitted entirely when the metadata is empty. That omission is the format's own compatibility rule: a metadata-free version-5 body is byte-identical to a version-4 body, and only the version word (and, because the version word is part of the AAD, the AEAD tag over it) differs between a v4 file and the v5 file the same calls and fixed entropy produce.
+
+```
+meta_count u16, then meta_count entries sorted by name byte-ascending:
+  name_len u8 | name | value_len u16 | value
+```
+
+A name is printable ASCII (bytes 0x20..=0x7E), 1..=255 bytes long; the length is one byte on the wire. A value is any byte string, 0..=65,535 bytes, opaque to the library. Both widths are fixed, the count word is included in the cap, and every read is bounded before it happens, as everywhere else in the format.
+
+**The name rule and the naming convention.** The printable-ASCII rule is enforced at parse and at encode, so every name the library stores can be re-emitted canonically and no name can smuggle a control byte into the section. What names *mean* is governed by convention only, not by a registry: each consumer namespaces its own keys and other consumers' keys are carried verbatim through its commits, so sharing one file never corrupts another consumer's data. The convention is reverse-DNS style, by example: the wallet GUI stores its account labels under `app.example.labels`, whose value is that consumer's own document — its shape is its business. A second consumer would store under `app.other.key`. A key exists when a value is stored under it; the library has no typed accessors, no key registry, no per-account scope, and one in-memory map from name to value is its entire metadata vocabulary.
+
+**Duplicates are tolerated; names are not.** A hand-written section may carry a name twice, or entries out of order. On read the last entry for a name wins — the in-memory map is the truth, and the canonical rewrite emits one sorted entry per name. Tolerance is the rule because metadata is presentation data, and a duplicated name must not strand a store. A name that breaks the rule, by contrast, refuses the whole file as corrupt at the offset where parsing stopped, as does a section that runs out of bytes mid-entry or carries bytes past its declared entry count.
+
+**The cap is enforced in both directions.** At encode, a commit whose section would pass 65,536 bytes is refused as a range error and nothing is written. At parse, a section longer than 65,536 bytes refuses the whole file as the same range error, before any record byte is read. Neither direction can produce or accept an out-of-policy file.
+
+**The API.** Three keystore methods:
+
+| method | what it does |
+| --- | --- |
+| `set_wallet_meta(name, value)` | insert or overwrite, then one ordinary commit — whole-image rewrite, generation bump, fresh nonce. It always commits, so crash safety matches every other keystore write. |
+| `remove_wallet_meta(name)` | remove and commit. Removing an absent name succeeds and does nothing: no commit, the generation does not move. |
+| `wallet_meta_value(name)` | read the value under a name, if any, exactly as it was written. |
+
+A name outside the rule is refused as a range error naming the length or the offending byte, before anything is sealed. A value that would push the section past the cap is refused the same way. Nothing else validates a value: the library refuses to know what one is.
+
+**The wallet mirrors.** The wallet session exposes the same three names as one-line delegations to the inner keystore, the writes taking `&mut self` and the read taking `&self`. The mirror exists because a live session owns the keystore by value: without it, every metadata edit would cost take-store plus a full re-reconciliation of every account over the network. The mirrors touch no reconciled session state, so a mid-session write cannot desync the accounts view — an edit persists as a local commit while the session stays open.
+
+**Version 4 stores.** A version-4 store opens as written, with no metadata, and upgrades at its first commit — a metadata write, an account added, a position advanced, whichever comes first — through the same re-seal the version-3 path uses. Until that write the file on disk is untouched and still version 4. The meta section appears only when a name is written and leaves with its last removal.
+
 ### Sizes
 
 ```
@@ -1056,24 +1089,25 @@ image_len(count) = 51 + 45 + 195 * count + 16
 | body header | 45 |
 | record | 195 |
 | tag | 16 |
+| wallet-meta section cap | 65,536 |
 | `MIN_IMAGE_LEN` — an empty store's image | 112 |
 | maximum accounts | 65,536 |
-| cap image — `image_len(65536)` | 12,779,632 |
+| cap image — `image_len(65536)` with a full section | 12,845,168 |
 | one derived account | 307 |
 | two accounts | 502 |
 
 A version-3 image is `112 + 178 * count`, so an image holding one record is 290 bytes there. `MIN_IMAGE_LEN` is the same 112 for both, because it carries no record term. It is the value the header read reports as the minimum of its length range; it is not a floor the parser enforces, and an image shorter than 112 bytes is refused as corrupt by the framing checks rather than as out of range.
 
-An image longer than 12,779,632 bytes is refused as a range error before anything else. The snapshot's length is also checked against that ceiling from its `stat` before the file is read; that earlier check reports the same error name with the same range, 112 to 12,779,632.
+An image longer than 12,845,168 bytes — the account cap's image plus a full wallet-meta section — is refused as a range error before anything else. The snapshot's length is also checked against that ceiling from its `stat` before the file is read; that earlier check reports the same error name with the same range, 112 to 12,845,168.
 
 ### What the parser refuses, in order
 
 Header stage, before any key is derived:
 
-1. total length above 12,779,632 — range error naming `keystore image length`.
+1. total length above 12,845,168 — range error naming `keystore image length`.
 2. fewer than 16 bytes for the tag — corrupt at `tag`.
 3. `magic` not `MCMKSTOR` — corrupt at `magic`, offset 0.
-4. `version` not 4 and not 3 — unsupported version, carrying the version read, the version written, and, for a version-1 or version-2 file, that file's first account.
+4. `version` not 5, 4 or 3 — unsupported version, carrying the version read, the version written, and, for a version-1 or version-2 file, that file's first account.
 5. `kdf_id` not 1 — unsupported version, carrying the id read and the id supported, naming no account.
 6. `m_cost_kib`, `t_cost` or `p_cost` above its ceiling, or parameters Argon2 rejects — range error naming the field.
 7. ciphertext shorter than 45 bytes — corrupt at `ciphertext shorter than a body header`, offset 51.
@@ -1085,7 +1119,7 @@ Body stage, over authenticated bytes. Offsets in these refusals are measured fro
 1. `master_present == 0` with any non-zero `master` byte — corrupt at `master seed present flag is 0 with non-zero bytes`.
 2. `master_present` not 0 or 1 — corrupt at `master seed present flag is not 0 or 1`.
 3. `count` above 65,536 — range error naming `keystore account count`.
-4. body length not equal to `45 + record_width * count`, where the record width is 195 for a version-4 image and 178 for a version-3 one — corrupt at `image length disagrees with count`.
+4. body length not equal to `45 + record_width * count` for a version-3 or version-4 image, where the record width is 195 for version 4 and 178 for version 3 — corrupt at `image length disagrees with count`. For a version-5 image the same base length must hold and the remainder past it — the wallet-meta section — may not exceed 65,536 bytes: a shorter body is corrupt at the same name, and a longer section is a range error naming `wallet meta section`, refused before any record byte is read.
 
 Then, per record, in this order:
 
@@ -1093,7 +1127,7 @@ Then, per record, in this order:
 6. `figures` flag 0 with a non-zero `reserved_balance` or `blk_to_live` — corrupt at `figures not zero while figures == 0`.
 7. `figures` flag not 0 or 1 — corrupt at `figures flag`.
 8. `pending == 0` with a non-zero `spent_index`, a non-zero `digest`, or a non-zero `figures` flag — corrupt at `pending fields not zero while pending == 0`.
-9. `pending == 1`, or `pending == 2` in a version-4 record, with `spent_index + 1 != wots_index` — corrupt at `pending index does not precede wots_index by one`. The relation holds in both occupied states.
+9. `pending == 1`, or `pending == 2` in a version-4 or version-5 record, with `spent_index + 1 != wots_index` — corrupt at `pending index does not precede wots_index by one`. The relation holds in both occupied states.
 10. any other `pending` byte, and `pending == 2` in a version-3 record — corrupt at `pending flag`.
 11. `kind` not 0, 1 or 2 — corrupt at `kind`.
 12. a derived record whose `body` padding is not 28 zero bytes — corrupt at `derived body padding not zero`.
@@ -1103,21 +1137,27 @@ Then, per record, in this order:
 
 The figures rules run before the state-byte rules, so a record with no block and a `figures` byte of 2 is refused as a bad figures flag rather than as a dirty state-0 record. Rules 12 to 15 are per kind, so exactly one kind's checks run per record.
 
-Finally, any byte left after `count` records — corrupt at `trailing bytes`. The body-length equality already fixes the body's length, so this is a belt rather than a reachable refusal.
+Finally, in a version-5 image only, the wallet-meta section, over authenticated bytes, in this order:
+
+16. `meta_count` entries whose bytes run out mid-entry, or a name length or value length the section does not hold — corrupt, naming which, at the offset where parsing stopped.
+17. a zero-length name, or a name byte outside printable ASCII — corrupt at `wallet meta name length` or `wallet meta name is not printable ASCII`.
+18. bytes left in the section after `meta_count` entries — corrupt at `wallet meta trailing bytes`.
+
+Entries are not required to be sorted or unique: the last entry for a name wins, the in-memory map is the truth, and the next commit emits one sorted entry per name (see [The wallet-scoped metadata](#the-wallet-scoped-metadata-version-5)). The section's length cap is refused earlier, as a range error, before any record byte is read.
 
 Every corrupt refusal carries an offset and never a byte of the file. The parser indexes nothing; every read is a bounded take that fails with the offset it stopped at, so a truncated or malformed image refuses rather than panicking.
 
-The encoder refuses the same two representable inconsistencies on the way out — records not strictly ascending, and an occupied block whose `spent_index + 1` is not `wots_index` — under the same wording the parser uses, plus one refusal that is the encoder's alone: a record carrying both an open and a settled block. It also refuses more than 65,536 records as a range error.
+The encoder refuses the same two representable inconsistencies on the way out — records not strictly ascending, and an occupied block whose `spent_index + 1` is not `wots_index` — under the same wording the parser uses, plus one refusal that is the encoder's alone: a record carrying both an open and a settled block. It also refuses more than 65,536 records as a range error, a meta section above 65,536 bytes as one naming `wallet meta section`, and a meta name that breaks the name rule as corrupt.
 
 ### Canonical encoding
 
-One state has exactly one image. The padding is enforced zero, an absent master is 32 enforced-zero bytes, an unoccupied block is 53 enforced-zero bytes across `spent_index`, `digest`, `figures` and the two u64, tag order is enforced, and the widths are fixed. Given the same state, the same KDF parameters, the same salt and the same nonce seed, the encoder produces byte-identical files.
+One state has exactly one image. The padding is enforced zero, an absent master is 32 enforced-zero bytes, an unoccupied block is 53 enforced-zero bytes across `spent_index`, `digest`, `figures` and the two u64, tag order is enforced, and the widths are fixed. The wallet-meta section is emitted from the in-memory map — one entry per name, sorted byte-ascending, the count word included, the whole section omitted when the map is empty — so a duplicate or an out-of-order entry a file carried cannot survive a rewrite. Given the same state, the same KDF parameters, the same salt and the same nonce seed, the encoder produces byte-identical files.
 
 ### Version 3 stores
 
-A version-3 snapshot opens. Its plaintext header has the same eight fields at the same offsets, so one key derivation and one AEAD path serve both versions; only the record width differs, 178 instead of 195. A version-3 record ends at the digest, and its reservation's figures are read as *not recorded* rather than as zeros.
+A version-3 snapshot opens. Its plaintext header has the same eight fields at the same offsets, so one key derivation and one AEAD path serve every version; only the record width differs, 178 instead of 195. A version-3 record ends at the digest, and its reservation's figures are read as *not recorded* rather than as zeros. A version-4 snapshot opens the same way with 195-byte records and no meta section.
 
-`open` never rewrites the snapshot. The handle remembers which version it read; the first commit under that handle — an account added, a position advanced, a spend reserved, a settle recorded, a master adopted, whichever comes first — seals version 4 under the next generation, so that image's nonce is fresh by construction. Until that write the file on disk is untouched and still version 3. After it, the handle reports that it crossed from 3, and the command that made the write says so on its page.
+`open` never rewrites the snapshot. The handle remembers which version it read; the first commit under that handle — an account added, a position advanced, a spend reserved, a settle recorded, a master adopted, a name stored in the wallet metadata, whichever comes first — seals version 5 under the next generation, so that image's nonce is fresh by construction. Until that write the file on disk is untouched and still the version it opened at. After it, the handle reports that it crossed, and the command that made the write says so on its page.
 
 The crossing is one way: a build older than this one no longer opens the re-sealed file, and the advice it gives is the advice it has for any version it cannot read — re-add the accounts into a fresh directory, which for an open reservation costs that key a second signature. This build, meeting a version word above the one it writes, says instead that a newer build wrote the store, to open it with a build at least that new, and not to rewrite it or re-add its accounts elsewhere.
 
@@ -1185,7 +1225,7 @@ The build refuses to compile for any target that is neither Unix nor Windows.
 
 ### The captured images
 
-Five real files are kept and read by the test suite. They are recordings of what this crate's encoders wrote, not oracle data, and they are never re-captured.
+Seven real files are kept and read by the test suite. They are recordings of what this crate's encoders wrote, not oracle data, and they are never re-captured.
 
 | file | size | parameters | role |
 | --- | --- | --- | --- |
@@ -1193,7 +1233,9 @@ Five real files are kept and read by the test suite. They are recordings of what
 | `keystore_v2_snapshot.bin` | 410 | — | a version-2 file: refused, and the source of the first-account naming |
 | `keystore_v3_snapshot.bin` | 290 | 65536/3/1 | the version-3 read path, one derived account |
 | `keystore_v3_reserved_snapshot.bin` | 290 | 8/1/1 | a version-3 file with a reservation open: the not-recorded figures arm |
-| `keystore_v4_snapshot.bin` | 307 | 65536/3/1 | the version-4 image this build must reproduce byte for byte |
+| `keystore_v4_snapshot.bin` | 307 | 65536/3/1 | the version-4 image: reproduced byte for byte apart from the version word and the tag it authenticates |
+| `keystore_v5_snapshot.bin` | 307 | 65536/3/1 | the version-4 pin's recipe under the version-5 word: metadata-free, its body byte-identical to the v4 pin's, reproduced byte for byte |
+| `keystore_v5_meta_snapshot.bin` | 380 | 8/1/1 | a version-5 store with two meta entries — one namespaced key, one foreign key — reproduced byte for byte, section included |
 
 The two published vectors the primitives are replayed against are RFC 9106 §5.3 for Argon2id and RFC 8439 §2.8.2 for ChaCha20-Poly1305, and the RFC texts are carried in the tree so the replayed literals have their provenance on disk.
 
@@ -1217,7 +1259,7 @@ Each account record is 195 bytes. The last 58 bytes are the position and the res
 | 179..187 | 8 | `reserved_balance` — nanoMochimo | u64 little-endian |
 | 187..195 | 8 | `blk_to_live` | u64 little-endian |
 
-A version-3 record is 178 bytes and ends at the digest. A reservation read out of one has its figures declared absent rather than read as zero; re-encoding it under version 4 writes figures flag 0 with both values zero, so an absent pair is produced both by the version-3 read and by a version-4 record whose flag is 0.
+A version-3 record is 178 bytes and ends at the digest. A reservation read out of one has its figures declared absent rather than read as zero; re-encoding it under the current version writes figures flag 0 with both values zero, so an absent pair is produced both by the version-3 read and by a current-version record whose flag is 0.
 
 ### The three states
 
@@ -1241,7 +1283,7 @@ The parser applies every rule below, the figures rules first and then the state-
 | figures flag is 0 or 1 | `figures flag` |
 | state 0 requires `spent_index`, `digest` and the figures flag all zero | `pending fields not zero while pending == 0` |
 | states 1 and 2 require `spent_index + 1 == wots_index` | `pending index does not precede wots_index by one` |
-| the state byte is 0, 1 or 2; state 2 only in a version-4 record | `pending flag` |
+| the state byte is 0, 1 or 2; state 2 only in a version-4 or version-5 record | `pending flag` |
 | a record never holds an open and a settled block together | `both an open and a settled reservation in one record` |
 
 The last rule is the encoder's alone: no state byte encodes both blocks, so the parser has no counterpart for it.
@@ -1257,7 +1299,7 @@ The last rule is the encoder's alone: no state byte encodes both blocks, so the 
 
 All four also refuse `NoSuchAccount` for a tag the store does not hold, and `persist_advance` refuses `Range` rather than wrapping when the stored position is already at the ceiling.
 
-Every transition is one whole-snapshot rewrite through the four-step commit described in [The keystore file](#the-keystore-file-format-version-4). In-memory state is applied only after those four steps return `Ok`, and a failure at any of them poisons the handle: every later call that reads or writes store state returns `Error::Poisoned`.
+Every transition is one whole-snapshot rewrite through the four-step commit described in [The keystore file](#the-keystore-file-format-version-5). In-memory state is applied only after those four steps return `Ok`, and a failure at any of them poisons the handle: every later call that reads or writes store state returns `Error::Poisoned`.
 
 `persist_advance` and `persist_advance_to` return an `AdvanceReceipt`. `persist_rollback_to` returns the position now stored. `persist_settled` returns `()`. Slots the write does not name keep both of their own blocks.
 
@@ -1737,7 +1779,7 @@ A password shorter than **12 characters** (Unicode scalar values, not bytes) is 
 
 ### The lock
 
-A store directory holds `accounts.mks` (the snapshot, written through a temporary file beside it) and `keystore.lock`, whose semantics are in [The keystore file](#the-keystore-file-format-version-4). A second process attempting to open the same store while another holds it is refused with a message naming the lock.
+A store directory holds `accounts.mks` (the snapshot, written through a temporary file beside it) and `keystore.lock`, whose semantics are in [The keystore file](#the-keystore-file-format-version-5). A second process attempting to open the same store while another holds it is refused with a message naming the lock.
 
 ---
 
@@ -1814,7 +1856,7 @@ A restored wallet that assumes position zero re-signs with every key the origina
 
 Secrets are held in one type, a fixed-width byte array wrapped in a zeroizing container, so the bytes are overwritten on drop. It has no `Display`, no `AsRef<[u8]>` and no derived `Debug`; its hand-written `Debug` renders `Secret<N>(<redacted>)`, and reading the bytes is a conspicuously named method so it shows up in review. Comparison is absent by design — a derived comparison over key material is variable-time and short-circuits on the first differing byte — and the crate's comparison of key material goes through a crate-private constant-time equality. The store's corruption errors carry an offset and never a byte.
 
-At rest, the store's record body and body header — which together carry every imported root and the master seed — are sealed as described in [The keystore file](#the-keystore-file-format-version-4). What that transfers is stated rather than implied: a stolen store yields nothing without the password and everything with it, so password strength is inside the threat model, and the wallet refuses a password shorter than 12 characters rather than warning about it.
+At rest, the store's record body and body header — which together carry every imported root and the master seed — are sealed as described in [The keystore file](#the-keystore-file-format-version-5). What that transfers is stated rather than implied: a stolen store yields nothing without the password and everything with it, so password strength is inside the threat model, and the wallet refuses a password shorter than 12 characters rather than warning about it.
 
 **Mechanism.** Four, each covering what the others cannot. A source scan walks every `.rs` file under the crate sources, treats an item as a holder if any field or variant type mentions a secret or zeroizing type *or* mentions a type already found to be a holder — so wrappers are covered transitively — and rejects a derived `Debug` on any of them; it also asserts at least one direct struct holder exists, so it cannot pass over an empty set, and an allow-list row naming no holder is itself a failure. Per type, unit tests pin the exact rendering of each hand-written `Debug`, which is the half no scan can see. A parsed scan of the secret type's own module rejects any derive or any impl of `PartialEq`, `Eq`, `PartialOrd` or `Ord`, matching the item forms that grant comparison rather than searching for the trait names, so the constant-time trait is not caught by it; two compile-fail cases with pinned compiler output hold the same rule at the compiler, and the scan requires both the cases and the run that compiles them. A drop-witness test reads back the memory a secret occupied after it is dropped, at two widths, which is the only way to observe zeroization surviving optimisation. A separate test asserts the sealed image never contains the imported root.
 

@@ -36,7 +36,7 @@ pub struct AccountLine {
 /// What the store said about its own format version: `Some(from)` when this
 /// invocation rewrote an older version in place.
 ///
-/// A version-3 store is re-sealed as version 4 by its first commit, after
+/// A version-3 or 4 store is re-sealed as version 5 by its first commit, after
 /// which older builds can no longer read it, so the command that made the
 /// change reports it. `None` for every store that was not rewritten under
 /// this handle, including any store opened only by a read-only command.

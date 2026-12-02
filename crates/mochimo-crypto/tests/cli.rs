@@ -6364,18 +6364,18 @@ fn status_and_balance_render_the_reserved_figures_on_their_own_lines_beside_the_
 }
 
 /// A migrated store says its figures were not recorded, and its first write
-/// re-seals it as version 4.
+/// re-seals it as the current format version.
 ///
 /// From a captured version-3 reservation: `status` and `balance` say the
 /// figures were not recorded under format version 3, print no upgrade line,
 /// and leave the file unchanged. The `settle` that lands it is the first
-/// write; its page says the store is now format version 4 and older builds
-/// cannot open it, and the version word is 4. A following `status` has no
+/// write; its page says the store is now format version 5 and older builds
+/// cannot open it, and the version word is 5. A following `status` has no
 /// upgrade line. Each command runs in a fresh process.
 #[test]
 fn a_migrated_store_says_its_figures_were_not_recorded_and_is_resealed_by_its_first_write() {
     const IMAGE: &[u8] = include_bytes!("../testdata/keystore_v3_reserved_snapshot.bin");
-    const UPGRADE: &str = "written in format version 4";
+    const UPGRADE: &str = "written in format version 5";
     let dir = ScratchDir::new("p13-migrated");
     drop(keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}")));
     dir.write_snapshot(IMAGE);
@@ -6401,14 +6401,14 @@ fn a_migrated_store_says_its_figures_were_not_recorded_and_is_resealed_by_its_fi
     assert!(settle.text.contains(UPGRADE) && settle.text.contains("older build"), "the command that made the first write did not announce the crossing:\n{}", settle.text);
     assert!(settle.index == 1 && !settle.pending, "settle left the store in the wrong state");
     let after = dir.snapshot_bytes();
-    assert_eq!(u16::from_le_bytes([after[8], after[9]]), 4, "the first write did not re-seal the store as version 4");
-    assert_eq!(after.len(), 51 + 45 + 195 + 16, "one version-4 record");
+    assert_eq!(u16::from_le_bytes([after[8], after[9]]), 5, "the first write did not re-seal the store as version 5");
+    assert_eq!(after.len(), 51 + 45 + 195 + 16, "one record, no meta section");
 
     let again = p10_child_session_run(dir.path(), "status", 4_000_000, 1, 100, None);
     assert_eq!(again.code, 0, "{}", again.text);
     assert!(again.text.contains("in sync"), "{}", again.text);
-    assert!(!again.text.contains(UPGRADE), "a store opened at version 4 printed the upgrade line:\n{}", again.text);
-    println!("  migrated store: status and balance say not recorded and write nothing; settle makes the first write, announces version 4; the next status is quiet");
+    assert!(!again.text.contains(UPGRADE), "a store opened at the current version printed the upgrade line:\n{}", again.text);
+    println!("  migrated store: status and balance say not recorded and write nothing; settle makes the first write, announces version 5; the next status is quiet");
 }
 
 // ---------------------------------------------------------------------------

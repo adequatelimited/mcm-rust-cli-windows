@@ -195,7 +195,7 @@ pub use medium::{Call, Disk, Instrumented, Medium};
 pub use sign::{KeyAccess, SpendSignature};
 pub use spend::SpendAddresses;
 
-use format::{RecordRef, Slot};
+use format::{RecordRef, Slot, WalletMeta};
 #[cfg(windows)]
 use medium::SLOT1_NAME;
 use medium::{SNAPSHOT_NAME, TEMP_NAME};
@@ -262,6 +262,10 @@ pub struct Keystore<M: Medium = Disk> {
     /// The master seed the store holds, if any. Held for the handle's life,
     /// which is one command, and zeroized on drop.
     master: Option<Secret<SEED_LEN>>,
+    /// The wallet-scoped metadata the store holds. Rides the AEAD body, so
+    /// it is encrypted by construction, and is carried through every commit.
+    /// Never changed before a commit returns `Ok`.
+    meta: format::WalletMeta,
     /// The store key and its derivation inputs. Derived once at open, because
     /// Argon2id costs about seventy milliseconds per derivation.
     crypto: StoreCrypto,
@@ -532,6 +536,7 @@ impl<M: Medium> Keystore<M> {
                 slots: BTreeMap::new(),
             },
             master: None,
+            meta: BTreeMap::new(),
             crypto: StoreCrypto {
                 key,
                 kdf,
@@ -543,7 +548,7 @@ impl<M: Medium> Keystore<M> {
             #[cfg(windows)]
             slots: Slots::fresh(),
         };
-        let image = ks.seal(&[], 0)?;
+        let image = ks.seal(&[], 0, &ks.meta)?;
         // Flush `dir`'s entry in its parent before the first commit, whether
         // or not this call created `dir`. A failure refuses `create`. On
         // Windows the medium's `fsync_parent` flushes nothing, as Win32
@@ -633,6 +638,7 @@ impl<M: Medium> Keystore<M> {
                 slots: parsed.slots,
             },
             master: parsed.master,
+            meta: parsed.meta,
             crypto: StoreCrypto {
                 key,
                 kdf,
@@ -718,6 +724,7 @@ impl<M: Medium> Keystore<M> {
                 slots: taken.parsed.slots,
             },
             master: taken.parsed.master,
+            meta: taken.parsed.meta,
             crypto: StoreCrypto {
                 key: taken.key,
                 kdf: taken.kdf,
@@ -749,13 +756,21 @@ impl<M: Medium> Keystore<M> {
         &mut self.medium
     }
 
-    /// Encode and seal one image, deriving the nonce from `generation`.
-    fn seal(&self, records: &[RecordRef<'_>], generation: u64) -> Result<Zeroizing<Vec<u8>>> {
+    /// Encode and seal one image, deriving the nonce from `generation`. The
+    /// caller names the metadata the image carries, so a write can seal its
+    /// own prospective map before anything in memory moves.
+    fn seal(
+        &self,
+        records: &[RecordRef<'_>],
+        generation: u64,
+        meta: &WalletMeta,
+    ) -> Result<Zeroizing<Vec<u8>>> {
         let nonce = crypt::nonce_for(&self.crypto.nonce_seed, generation);
         format::encode(
             records,
             generation,
             self.master.as_ref(),
+            meta,
             self.crypto.kdf,
             &self.crypto.salt,
             &self.crypto.key,
@@ -854,6 +869,7 @@ impl<M: Medium> Keystore<M> {
             &records,
             next_gen,
             Some(master),
+            &self.meta,
             self.crypto.kdf,
             &self.crypto.salt,
             &self.crypto.key,
@@ -1046,7 +1062,7 @@ impl<M: Medium> Keystore<M> {
             max: u64::MAX - 1,
             got: generation,
         })?;
-        let image = self.seal(&Self::records_with(slots, None, Some((&account, tag))), next_gen)?;
+        let image = self.seal(&Self::records_with(slots, None, Some((&account, tag))), next_gen, &self.meta)?;
         let _durable: Durable = self.commit(&image)?;
         let (g, slots) = self.live_mut()?;
         *g = next_gen;
@@ -1209,7 +1225,7 @@ impl<M: Medium> Keystore<M> {
         })?;
         let image = {
             let (_, slots) = self.live()?;
-            self.seal(&Self::records_with(slots, Some((tag, next, pending, settled)), None), next_gen)?
+            self.seal(&Self::records_with(slots, Some((tag, next, pending, settled)), None), next_gen, &self.meta)?
         };
         let durable = self.commit(&image)?;
         // Apply in memory exactly what disk now holds. An error here would
@@ -1263,7 +1279,7 @@ impl<M: Medium> Keystore<M> {
             max: u64::MAX - 1,
             got: generation,
         })?;
-        let image = self.seal(&Self::records_with(slots, Some((tag, index, None, Some(block))), None), next_gen)?;
+        let image = self.seal(&Self::records_with(slots, Some((tag, index, None, Some(block))), None), next_gen, &self.meta)?;
         let _durable: Durable = self.commit(&image)?;
         // Apply in memory what disk now holds; an error here poisons, as in
         // `advance_committed`.
@@ -1276,6 +1292,92 @@ impl<M: Medium> Keystore<M> {
             Ok(())
         })();
         self.poison_on(applied)
+    }
+
+    /// Store one value in the wallet-scoped metadata, and commit.
+    ///
+    /// The metadata rides the AEAD body, so it is encrypted by construction:
+    /// one password protects it, and moving, copying or backing up the store
+    /// carries it along. The commit is an ordinary one -- whole-image
+    /// rewrite, generation bump, fresh nonce -- so crash safety matches every
+    /// other keystore write, and this method always commits. Inserting a
+    /// name that is already present overwrites it.
+    ///
+    /// The library never interprets `value`: it is stored and returned as
+    /// opaque bytes, so a consumer's document format can evolve without a
+    /// library release. Names are governed by convention only, not by a
+    /// registry: a consumer namespaces its own keys (reverse-DNS style, for
+    /// example `app.example.labels`) and other consumers' keys are carried
+    /// verbatim through its commits. A name is printable ASCII,
+    /// [`format::META_NAME_MIN`]..=[`format::META_NAME_MAX`] bytes.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Range`] for a name outside the rule, naming the length or
+    /// the offending byte, and for a value that would push the section past
+    /// its 64 KiB cap; the write is refused and nothing changes, on disk or
+    /// in memory. The errors any other keystore write can raise.
+    pub fn set_wallet_meta(&mut self, name: &str, value: &[u8]) -> Result<Durable> {
+        format::checked_meta_name(name)?;
+        let (generation, slots) = self.live()?;
+        // The prospective map is sealed, never the live one: memory is
+        // never changed before a commit returns `Ok`.
+        let mut meta = self.meta.clone();
+        meta.insert(name.to_owned(), value.to_vec());
+        let next_gen = generation.checked_add(1).ok_or(Error::Range {
+            what: "keystore generation",
+            min: 0,
+            max: u64::MAX - 1,
+            got: generation,
+        })?;
+        let image = self.seal(&Self::records_with(slots, None, None), next_gen, &meta)?;
+        let durable = self.commit(&image)?;
+        let (g, _) = self.live_mut()?;
+        *g = next_gen;
+        self.meta = meta;
+        Ok(durable)
+    }
+
+    /// Remove one name from the wallet-scoped metadata, and commit.
+    ///
+    /// Removing an absent but rule-conforming name succeeds and does nothing:
+    /// nothing changed, so there is no commit and the generation does not
+    /// move.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Range`] for a name outside the rule, and the errors any
+    /// other keystore write can raise.
+    pub fn remove_wallet_meta(&mut self, name: &str) -> Result<()> {
+        format::checked_meta_name(name)?;
+        let (generation, slots) = self.live()?;
+        if !self.meta.contains_key(name) {
+            return Ok(());
+        }
+        let mut meta = self.meta.clone();
+        meta.remove(name);
+        let next_gen = generation.checked_add(1).ok_or(Error::Range {
+            what: "keystore generation",
+            min: 0,
+            max: u64::MAX - 1,
+            got: generation,
+        })?;
+        let image = self.seal(&Self::records_with(slots, None, None), next_gen, &meta)?;
+        let _durable: Durable = self.commit(&image)?;
+        let (g, _) = self.live_mut()?;
+        *g = next_gen;
+        self.meta = meta;
+        Ok(())
+    }
+
+    /// The value stored under one wallet-metadata name, if any.
+    ///
+    /// The bytes come back exactly as they were written: the library never
+    /// interprets them. A name that is absent, including one this build's
+    /// name rule would refuse, reads as `None`.
+    pub fn wallet_meta_value(&self, name: &str) -> Result<Option<&[u8]>> {
+        self.live()?;
+        Ok(self.meta.get(name).map(Vec::as_slice))
     }
 
     /// Consume the handle into its records: the only path by which key
