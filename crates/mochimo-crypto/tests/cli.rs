@@ -4807,15 +4807,15 @@ mod pty {
         let has = |name: &str| store.listing().iter().any(|n| n == name);
 
         // A real store, then a copy with version word 2 and no lock. The
-        // current word is 4 and 3 is still readable; 2 is refused.
+        // current word is 5 and 4 and 3 are still readable; 2 is refused.
         let ks = Keystore::create(store.path(), &super::keystore_harness::init())
             .unwrap_or_else(|e| panic!("{e}"));
         drop(ks);
         let mut image = store.snapshot_bytes();
         assert_eq!(
             u16::from_le_bytes([image[8], image[9]]),
-            4,
-            "premise: a fresh store's version word is 4; the flip below assumes the layout"
+            5,
+            "premise: a fresh store's version word is 5; the flip below assumes the layout"
         );
         image[8..10].copy_from_slice(&2u16.to_le_bytes());
         store.write_snapshot(&image);
@@ -4848,7 +4848,7 @@ mod pty {
         assert_eq!(o2.code, Some(3), "create over an existing snapshot did not exit 3.\n--- screen ---\n{}\n--- stderr ---\n{}", o2.screen, o2.stderr);
         assert!(o2.stderr.contains("a keystore already exists") && o2.stderr.contains("snapshot is present"), "the refusal does not name the snapshot:\n{}", o2.stderr);
         assert!(
-            o2.stderr.contains("use a different --dir") && o2.stderr.contains("restore --account N"),
+            o2.stderr.contains("use a different --dir") && o2.stderr.contains("add --account N"),
             "the refusal names no next step:\n{}",
             o2.stderr
         );
