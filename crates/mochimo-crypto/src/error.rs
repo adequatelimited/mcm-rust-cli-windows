@@ -251,6 +251,11 @@ pub enum Error {
     ReconciliationRefused {
         what: &'static str,
     },
+    /// An operation that would act on an account was asked of one stored
+    /// before it is funded: the chain has never explained it. Reading is
+    /// permitted — the address is how the account gets funded — but nothing
+    /// acts until the chain shows the account.
+    AwaitingBalance,
     /// An `OperatorAcknowledgement` does not name the tag and index the store
     /// is currently diverged by.
     AcknowledgementDoesNotMatch,
@@ -512,20 +517,21 @@ impl fmt::Display for Error {
                 if version_arm && got > supported {
                     write!(
                         f,
-                        "keystore snapshot is format version {got}; this build reads versions {} \
-                         and {supported} and writes version {supported}. A version this build does \
-                         not read is not damage: a NEWER build of this wallet wrote this store. Open \
-                         it with a build at least that new, and do not rewrite it or re-add its \
-                         accounts elsewhere -- a reservation open in it can be re-signed only from \
-                         it.",
-                        crate::keystore::format::V3_VERSION
+                        "keystore snapshot is format version {got}; this build reads versions {}, \
+                         {} and {supported} and writes version {supported}. A version this build \
+                         does not read is not damage: a NEWER build of this wallet wrote this \
+                         store. Open it with a build at least that new, and do not rewrite it or \
+                         re-add its accounts elsewhere -- a reservation open in it can be \
+                         re-signed only from it.",
+                        crate::keystore::format::V3_VERSION,
+                        crate::keystore::format::V4_VERSION
                     )?;
                 } else if version_arm {
                     write!(
                         f,
                         "keystore snapshot is format version {got}; this build reads version \
-                         {supported} (and reads a version-3 store, re-sealing it as version \
-                         {supported} on its first write). A version this \
+                         {supported} (and reads a version-3 or version-4 store, re-sealing it as \
+                         version {supported} on its first write). A version this \
                          build does not read is not damage: an older store is migrated by \
                          re-adding its accounts into a FRESH directory (from the master seed, and \
                          from each imported account's root and first address), never by rewriting \
@@ -733,6 +739,15 @@ impl fmt::Display for Error {
                 "this account is not reconciled with the chain ({what}), so no spend operation \
                  on it is permitted. Read the divergence report and act on it; the wallet fails closed \
                  because the three causes of divergence have three different correct recoveries"
+            ),
+            Error::AwaitingBalance => f.write_str(
+                "this account is awaiting balance. It was stored before it was funded, and the \
+                 chain has not answered for it yet, so no operation can act on it: its key has \
+                 never signed from this store, and the chain's \"account not found\" cannot say \
+                 whether that is because the account is new or because it was emptied elsewhere. \
+                 Sending funds to the account's displayed address is the whole of the activation: \
+                 the next reconciliation that shows the account makes it an ordinary one, and \
+                 nothing needs to be flipped",
             ),
             Error::AcknowledgementDoesNotMatch => f.write_str(
                 "this acknowledgement does not name the divergence this store is in now. An \

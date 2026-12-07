@@ -31,6 +31,7 @@ mod extension_export;
 use chain::{access, addr_at, hexs, master, pos, tag1, Chain, ChainState, ADDRESS_AT_1, TAG};
 use keystore_harness::{reopen, ScratchDir};
 use mochimo_crypto::account::{Account, WotsIndex};
+use mochimo_crypto::addr::Tag;
 use mochimo_crypto::consts::{ADDR_TAG_LEN, MFEE};
 use mochimo_crypto::keystore::{Disk, Figures, KeyAccess, Keystore, Pending};
 use mochimo_crypto::mesh::{MeshClient, TxId};
@@ -454,6 +455,56 @@ fn a_wallet_opens_when_every_account_reconciles() {
     }
 }
 
+/// A metadata write through the open wallet session is a local commit: the
+/// session stays usable, the accounts view is exactly what open produced,
+/// and a reopen sees the value.
+///
+/// The mirrors exist because a live session owns the keystore by value:
+/// without them, every metadata edit would cost take-store plus a full
+/// re-reconciliation over the network. This test holds the session open
+/// across a write and a remove and checks that nothing reconciled moved.
+#[test]
+fn a_mid_session_meta_write_is_a_local_commit_that_leaves_the_session_usable() {
+    let (dir, ks) = store("meta-mirror");
+    let client = MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 9_000))]));
+    let m = master();
+    let mut w = Wallet::open(ks, client, Some(&m)).unwrap_or_else(|e| panic!("{e}"));
+    let accounts_before = w.accounts().to_vec();
+    assert_eq!(
+        w.wallet_meta_value("app.example.labels").unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "a fresh store read a metadata value"
+    );
+
+    // Write through the mirror; read through the same session.
+    let _durable = w
+        .set_wallet_meta("app.example.labels", br#"{"1":"Savings"}"#)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        w.wallet_meta_value("app.example.labels").unwrap_or_else(|e| panic!("{e}")),
+        Some(&br#"{"1":"Savings"}"#[..]),
+        "the value did not read back through the writing session"
+    );
+
+    // The accounts view is exactly what open produced, and the session still
+    // reconciles: the write touched no reconciled session state.
+    assert_eq!(w.accounts(), &accounts_before[..], "the accounts view moved under a metadata write");
+    let status = w.status(&TAG, &access(&m)).unwrap_or_else(|d| panic!("{d:?}"));
+    assert!(
+        matches!(status, AccountStatus::InSync { .. }),
+        "the session stopped reconciling after a metadata write: {status:?}"
+    );
+
+    // Remove through the mirror; a reopen of the store sees the removal.
+    w.remove_wallet_meta("app.example.labels").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(w.wallet_meta_value("app.example.labels").unwrap(), None);
+    let (store, _client) = w.into_parts();
+    drop(store);
+    let reopened = reopen("meta-mirror reopen", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(reopened.wallet_meta_value("app.example.labels").unwrap(), None);
+    println!("  meta mirrors: mid-session write and remove are local commits; the accounts view and reconciliation are untouched");
+}
+
 /// Every refusal path the constructor has, each by its own variant. Four go
 /// through `Wallet::open`; the unlocatable-address case goes through the
 /// reconciler `open` calls, at a small ceiling.
@@ -504,15 +555,25 @@ fn the_wallet_refuses_to_open_on_every_unreconcilable_account() {
     ), "{div:?}");
     refusals += 1;
 
-    // the ledger has no entry for the tag
-    let (_d3, ks) = store("recon-absent");
+    // the ledger has no entry for the tag. The account sits past position 0
+    // on purpose: at position 0 with no reservation the same chain answer is
+    // an *awaiting balance* account, which opens (`store_of_only_awaiting_
+    // accounts_opens_and_lists_them`), so the refusal this arm drives needs
+    // the history a past-0 position carries.
+    let (dir3, ks) = store("recon-absent");
+    let mut ks = ks;
+    let _ = ks.persist_advance_to(&TAG, pos(1)).unwrap_or_else(|e| panic!("{e}"));
+    drop(ks);
+    let ks = reopen("recon-absent", dir3.path())
+        .result
+        .unwrap_or_else(|e| panic!("{e}"));
     let refusal3 = Wallet::open(
         ks,
         MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])),
         Some(&m),
     )
-    .expect_err("an absent tag must refuse");
-    assert!(matches!(refusal3.diverged[0], Divergence::TagUnresolved { .. }));
+    .expect_err("an absent tag past position 0 must refuse");
+    assert!(matches!(refusal3.diverged[0], Divergence::TagUnresolved { local, .. } if local == pos(1)));
     refusals += 1;
 
     // the chain cannot be reached
@@ -549,13 +610,20 @@ fn the_refusal_reports_every_failing_account_not_the_first() {
     // Account 1, not `imported_account()`: the harness's imported account is
     // the same account derived at index 0, which the store would refuse.
     ks.add(Account::derive(&master(), 1)).unwrap_or_else(|e| panic!("{e}"));
-    let tag1 = derive::derive_account_tag(&master(), 1);
+    // Account 1 sits past position 0: at position 0 an absent tag is an
+    // awaiting account, which opens, and this test drives the refusal that
+    // reports every failing account.
+    let _ = ks.persist_advance_to(&tag1(), pos(1)).unwrap_or_else(|e| panic!("{e}"));
+    drop(ks);
+    let ks = reopen("recon-many", dir.path())
+        .result
+        .unwrap_or_else(|e| panic!("{e}"));
     let m = master();
     let refusal = Wallet::open(
         ks,
         MeshClient::new(Chain::new(&[
             (TAG, ChainState::At(addr_at(3), 1)),
-            (tag1, ChainState::Absent),
+            (tag1(), ChainState::Absent),
         ])),
         Some(&m),
     )
@@ -638,6 +706,246 @@ fn local_ahead_of_the_chain_refuses_and_says_which_direction() {
     assert!(text.contains("3 BEHIND local"), "the direction is not stated:\n{text}");
     assert!(text.contains("roll back to 0 through the acknowledged path"), "the rollback is not named:\n{text}");
     assert!(text.contains("has signed before"), "the rollback's cost is not named:\n{text}");
+}
+
+// ---------------------------------------------------------------------------
+// Awaiting balance: accounts stored before they are funded
+// ---------------------------------------------------------------------------
+
+/// A second derived account: `F-address-widths`' master at index 1, at key
+/// position 0, so the store holds it before it is funded.
+fn awaiting_pair(name: &str) -> (ScratchDir, Keystore, Tag) {
+    let dir = ScratchDir::new(name);
+    let mut ks = Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}"));
+    let _ = ks.adopt_master(&master()).unwrap_or_else(|e| panic!("{e}"));
+    ks.add(Account::derive(&master(), 0)).unwrap_or_else(|e| panic!("{e}"));
+    ks.add(Account::derive(&master(), 1)).unwrap_or_else(|e| panic!("{e}"));
+    let tag1 = derive::derive_account_tag(&master(), 1);
+    (dir, ks, tag1)
+}
+
+/// A store of only awaiting accounts opens and lists them: the narrowed
+/// startup refusal, and the inference's shape at position 0.
+#[test]
+fn store_of_only_awaiting_accounts_opens_and_lists_them() {
+    let (_dir, ks) = store("recon-awaiting-only");
+    let m = master();
+    let client = MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)]));
+    let w = Wallet::open(ks, client, Some(&m)).unwrap_or_else(|e| panic!("{e}"));
+    // Nothing reconciled, and the wallet still opens: the refusal fires only
+    // when every account is unexplained.
+    assert!(w.accounts().is_empty(), "an awaiting account was counted as reconciled");
+    assert!(w.diverged().is_empty(), "an awaiting account was counted as diverged");
+    assert_eq!(w.awaiting_balance().len(), 1, "the account was not partitioned as awaiting");
+    let a = &w.awaiting_balance()[0];
+    assert_eq!(a.tag, TAG);
+    assert_eq!(a.address, addr::from_implicit(&TAG), "position 0's address is not the implicit one");
+    assert!(w.is_awaiting_balance(&TAG));
+    // An empty store still opens as it always has.
+    let dir2 = ScratchDir::new("recon-awaiting-empty");
+    let ks2 = Keystore::create(dir2.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}"));
+    let w2 = Wallet::open(ks2, MeshClient::new(Chain::new(&[])), Some(&m)).unwrap_or_else(|e| panic!("{e}"));
+    assert!(w2.accounts().is_empty() && w2.awaiting_balance().is_empty());
+}
+
+/// An awaiting account never blocks startup and never shades a diverged
+/// sibling: both are reported, each in its own partition.
+#[test]
+fn an_awaiting_account_opens_alongside_a_diverged_sibling() {
+    let (_dir, ks, tag1) = awaiting_pair("recon-awaiting-mixed");
+    let m = master();
+    // TAG diverges (the chain is 3 ahead); tag1 is unfunded and absent.
+    let w = Wallet::open(
+        ks,
+        MeshClient::new(Chain::new(&[
+            (TAG, ChainState::At(addr_at(3), 1)),
+            (tag1, ChainState::Absent),
+        ])),
+        Some(&m),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(w.awaiting_balance().len(), 1);
+    assert_eq!(w.awaiting_balance()[0].tag, tag1);
+    assert_eq!(w.diverged().len(), 1);
+    assert_eq!(w.diverged()[0].tag(), TAG);
+    assert!(w.accounts().is_empty());
+}
+
+/// Every acting operation on an awaiting account is refused with the named
+/// refusal; reading is permitted.
+#[test]
+fn every_acting_operation_on_an_awaiting_account_is_refused_by_name() {
+    let (_dir, ks, _tag1) = awaiting_pair("recon-awaiting-acts");
+    let m = master();
+    let tag1 = derive::derive_account_tag(&master(), 1);
+    let mut w = Wallet::open(
+        ks,
+        // TAG is funded and reconciled; tag1 is stored and unfunded.
+        MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 5_000)), (tag1, ChainState::Absent)])),
+        Some(&m),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    let access = access(&m);
+    let text_of = |e: &Error| e.to_string();
+
+    // Spend planning, and the addresses a spend is built from.
+    let plan = w.plan(&tag1, &access, vec![Destination { tag: TAG, reference: [0; 16], amount: 1 }], MFEE, 0);
+    let e = plan.expect_err("plan on an awaiting account must refuse");
+    assert!(matches!(e, Error::AwaitingBalance), "{e:?}");
+    assert!(text_of(&e).contains("this account is awaiting balance"), "{e}");
+    let e = w.spend_addresses(&tag1, &access).expect_err("spend_addresses on an awaiting account must refuse");
+    assert!(matches!(e, Error::AwaitingBalance), "{e:?}");
+
+    // Re-signing: the gate fires before the store's reservation is read.
+    let e = w
+        .resign_pending(&tag1, &access, Vec::<Destination>::new(), MFEE, 0)
+        .expect_err("resign on an awaiting account must refuse");
+    assert!(matches!(e, Error::AwaitingBalance), "{e:?}");
+
+    // Settling.
+    let e = w.settle_if_landed(&tag1, &access).expect_err("settle on an awaiting account must refuse");
+    assert!(matches!(e, Error::AwaitingBalance), "{e:?}");
+    assert!(text_of(&e).contains("this account is awaiting balance"), "{e}");
+
+    // The acknowledged advance: an awaiting account has no divergence to
+    // acknowledge, and the refusal says what the account is instead of what
+    // the acknowledgement does not match.
+    let divergence = Divergence::IndexMismatch {
+        tag: tag1,
+        local: pos(0),
+        local_address: addr_at(0),
+        chain_address: addr_at(2),
+        balance: 1,
+        stream: ks_stream_of(&w, &TAG),
+        found: ChainPosition::Ahead { index: pos(2), gap: 2 },
+        reverted_settle: None,
+    };
+    let ack = OperatorAcknowledgement::of(&divergence).expect("an Ahead divergence has an advance target");
+    let e = w
+        .advance_after_operator_review(&tag1, &access, ack)
+        .expect_err("the acknowledged advance on an awaiting account must refuse");
+    assert!(matches!(e, Error::AwaitingBalance), "{e:?}");
+
+    // A funded sibling is unaffected: acting on it plans normally.
+    let funded = w.plan(&TAG, &access, vec![Destination { tag: tag1, reference: [0; 16], amount: 1 }], MFEE, 0);
+    assert!(funded.is_ok(), "the funded sibling's plan was refused: {:?}", funded.err());
+}
+
+/// The stream id of `TAG` in the wallet's store, for a divergence the tests
+/// fabricate.
+fn ks_stream_of<M: mochimo_crypto::keystore::Medium, T: mochimo_crypto::mesh::Transport>(
+    w: &Wallet<M, T>,
+    tag: &Tag,
+) -> mochimo_crypto::account::StreamId {
+    w.store().stream_id(tag).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// Reading is permitted on an awaiting account: the status diagnostic runs,
+/// and the store derives the address that gets the account funded.
+#[test]
+fn reading_stays_permitted_for_an_awaiting_account() {
+    let (_dir, ks, _tag1) = awaiting_pair("recon-awaiting-reading");
+    let m = master();
+    let tag1 = derive::derive_account_tag(&master(), 1);
+    let w = Wallet::open(
+        ks,
+        MeshClient::new(Chain::new(&[(TAG, ChainState::Absent), (tag1, ChainState::Absent)])),
+        Some(&m),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    // The status diagnostic answers with the divergence it finds, without
+    // refusing and without acting.
+    let diagnostic = w.status(&tag1, &access(&m));
+    assert!(
+        matches!(diagnostic, Err(Divergence::TagUnresolved { .. })),
+        "the diagnostic did not answer: {:?}",
+        diagnostic
+    );
+    // The address the account is funded at, from the store's own derivation.
+    let address = w
+        .store()
+        .address_at(&tag1, WotsIndex::ZERO, &access(&m))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(address, addr::from_implicit(&tag1));
+}
+
+/// The promotion is a non-event: the first reconciliation that shows the
+/// account makes it an ordinary reconciled account, and nothing is written.
+#[test]
+fn an_awaiting_account_becomes_an_ordinary_account_when_the_chain_shows_it() {
+    let (dir, ks, tag1) = awaiting_pair("recon-awaiting-promote");
+    let m = master();
+    let before = dir.snapshot_bytes();
+    drop(ks);
+    // The chain has been paid: tag1 now holds its position-0 address. TAG is
+    // still unfunded, so it stays awaiting — the promotion is per account.
+    let paid = addr::from_implicit(&tag1);
+    let w = Wallet::open(
+        Keystore::open(dir.path(), &keystore_harness::unlock()).unwrap_or_else(|e| panic!("{e}")),
+        MeshClient::new(Chain::new(&[(tag1, ChainState::At(paid, 12_345))])),
+        Some(&m),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(!w.is_awaiting_balance(&tag1), "a funded account stayed awaiting");
+    assert!(w.is_awaiting_balance(&TAG), "an unfunded account stopped awaiting");
+    assert_eq!(w.accounts().len(), 1, "the funded account did not reconcile");
+    match &w.accounts().iter().find(|(t, _)| *t == tag1).expect("the account is listed").1 {
+        AccountStatus::InSync { index, balance, .. } => {
+            assert_eq!(*index, WotsIndex::ZERO);
+            assert_eq!(*balance, 12_345);
+        }
+        other => panic!("{other:?}"),
+    }
+    let after = dir.snapshot_bytes();
+    assert_eq!(before, after, "the promotion wrote to the store");
+}
+
+/// An awaiting account the chain first shows elsewhere — at a position other
+/// than zero — follows the existing recovery path, not the awaiting one.
+#[test]
+fn an_awaiting_account_the_chain_first_shows_elsewhere_keeps_the_recovery_path() {
+    let (_dir, ks) = store("recon-awaiting-elsewhere");
+    let m = master();
+    // The tag has history on another install of this seed: the chain holds
+    // it 3 keys ahead of position 0.
+    let refusal = Wallet::open(
+        ks,
+        MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(3), 77))])),
+        Some(&m),
+    )
+    .expect_err("a tag with history elsewhere must refuse, not await");
+    assert!(
+        matches!(
+            refusal.diverged[0],
+            Divergence::IndexMismatch {
+                found: ChainPosition::Ahead { index, gap: 3 },
+                ..
+            } if index == pos(3)
+        ),
+        "{:?}",
+        refusal.diverged[0]
+    );
+    let text = format!("{refusal}");
+    assert!(text.contains("reconcile"), "the recovery path is not named:\n{text}");
+}
+
+/// An unreachable node verifies nothing: offline behavior is exactly
+/// today's, and silence from the network is never read as "awaiting".
+#[test]
+fn an_unreachable_node_keeps_the_refusal_at_position_zero() {
+    let (_dir, ks) = store("recon-awaiting-offline");
+    let m = master();
+    let refusal = Wallet::open(
+        ks,
+        MeshClient::new(Chain::new(&[(TAG, ChainState::Unreachable)])),
+        Some(&m),
+    )
+    .expect_err("an unreachable chain must refuse");
+    assert!(
+        matches!(refusal.diverged[0], Divergence::ChainUnreachable { .. }),
+        "{:?}",
+        refusal.diverged[0]
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -1159,20 +1467,32 @@ fn a_reservation_with_the_chain_at_neither_address_is_divergence() {
 /// The node's "account not found" is not treated as the ledger's absence at
 /// either the reconcile or the restore site (`recon`'s module doc, fact 3):
 /// both reports name the three readings and prefer none.
+///
+/// The reconcile site's account sits past position 0: at position 0 with no
+/// reservation the same chain answer partitions the account as *awaiting
+/// balance*, which opens rather than refusing
+/// (`store_of_only_awaiting_accounts_opens_and_lists_them`). A position past
+/// 0 keeps today's divergence, because the account has history here.
 #[test]
 fn a_node_that_does_not_resolve_a_tag_is_not_reported_as_never_funded() {
     let m = master();
 
     // The reconcile site, through the wallet's refusal.
-    let (_d, ks) = store("recon-unresolved");
+    let (dir, ks) = store("recon-unresolved");
+    let mut ks = ks;
+    let _ = ks.persist_advance_to(&TAG, pos(1)).unwrap_or_else(|e| panic!("{e}"));
+    drop(ks);
+    let ks = reopen("recon-unresolved", dir.path())
+        .result
+        .unwrap_or_else(|e| panic!("{e}"));
     let refusal = Wallet::open(
         ks,
         MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])),
         Some(&m),
     )
-    .expect_err("an unresolved tag must refuse");
+    .expect_err("an unresolved tag past position 0 must refuse");
     assert!(
-        matches!(refusal.diverged[0], Divergence::TagUnresolved { local: WotsIndex::ZERO, .. }),
+        matches!(refusal.diverged[0], Divergence::TagUnresolved { local, .. } if local == pos(1)),
         "{:?}",
         refusal.diverged[0]
     );

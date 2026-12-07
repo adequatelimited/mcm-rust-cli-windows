@@ -5,10 +5,10 @@
 //!
 //! # Outside `Wallet::open`
 //!
-//! `Wallet::open` reconciles every account and refuses when the node does not
-//! resolve a tag, which is always the case for a tag never paid. So, like
-//! `create` and `restore`, this command opens no wallet, signs nothing and
-//! asks the chain nothing.
+//! This command opens no wallet, signs nothing and asks the chain nothing,
+//! like `create`, `add` and `restore`. It answers for accounts the wallet
+//! would partition as awaiting balance, and for accounts a store the wallet
+//! refuses holds, so it runs on the raw keystore.
 //!
 //! # Seed requirement
 //!

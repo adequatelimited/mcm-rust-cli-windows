@@ -154,11 +154,16 @@ fn adopt_master_refuses_to_replace_a_seed_and_leaves_the_store_untouched() {
 ///
 /// 1. The v3 file opens through `Keystore::open` with the master and account
 ///    0 as written, and `open` does not rewrite it.
-/// 2. The same calls reproduce the v4 file byte for byte, covering the whole
-///    sealed path including `nonce_for`.
-/// 3. The opened v3 store and the fresh v4 store agree on master, account,
+/// 2. The same calls reproduce the v4 file byte for byte, apart from the
+///    version word and the AEAD tag that authenticates it: this build writes
+///    version 5, the version word is part of the AAD, so the tag over the
+///    same body differs with it. The ciphertext (a stream cipher over an
+///    identical plaintext and nonce), the header around the version word and
+///    the decrypted body all agree, which covers the sealed path including
+///    `nonce_for`.
+/// 3. The opened v3 store and the fresh v5 store agree on master, account,
 ///    index, reservation, retained block and generation.
-/// 4. The first write re-seals the v3 store as version 4, the handle reports
+/// 4. The first write re-seals the v3 store as version 5, the handle reports
 ///    the upgrade from 3, and a reopen reads it.
 ///
 /// This checks compatibility, not correctness (see
@@ -182,7 +187,7 @@ fn a_store_sealed_by_an_earlier_build_opens_and_is_reproduced_byte_for_byte() {
     };
 
     // Both plaintext headers must carry the production KDF parameters.
-    for (what, image, version, record) in [("v3", V3_IMAGE, V3_VERSION, V3_RECORD), ("v4", V4_IMAGE, VERSION, RECORD)] {
+    for (what, image, version, record) in [("v3", V3_IMAGE, V3_VERSION, V3_RECORD), ("v4", V4_IMAGE, V4_VERSION, RECORD)] {
         assert_eq!(&image[..8], b"MCMKSTOR");
         assert_eq!(u16::from_le_bytes([image[8], image[9]]), version, "the {what} pin is not version {version}");
         let field = |at: usize| u32::from_le_bytes([image[at], image[at + 1], image[at + 2], image[at + 3]]);
@@ -237,7 +242,10 @@ fn a_store_sealed_by_an_earlier_build_opens_and_is_reproduced_byte_for_byte() {
         "open re-sealed the version-3 snapshot; the read path must not write"
     );
 
-    // 2: this build writes the same bytes as the v4 file.
+    // 2: this build writes the same bytes as the v4 file, apart from the
+    // version word (now 5) and the AEAD tag, which the version word
+    // authenticates. The ciphertext itself must agree byte for byte, because
+    // the plaintext and the nonce do.
     let dir2 = ScratchDir::new("v4-pinned-recreate");
     {
         let mut ks = Keystore::create(
@@ -254,16 +262,32 @@ fn a_store_sealed_by_an_earlier_build_opens_and_is_reproduced_byte_for_byte() {
         ks.add(Account::derive(&m, 0)).unwrap_or_else(|e| panic!("{e}"));
     }
     let fresh = dir2.snapshot_bytes_under(PASSWORD);
-    let first_difference = fresh.iter().zip(V4_IMAGE.iter()).position(|(a, b)| a != b);
-    assert!(
-        fresh.len() == V4_IMAGE.len() && first_difference.is_none(),
-        "this build does not reproduce, byte for byte, the version-4 store its own earlier build \
-         sealed under the same password, salt, nonce seed and master at Kdf::RECOMMENDED: {} \
-         bytes against {}, first difference at byte {:?}. The sealed path moved -- derive_key, \
-         nonce_for, encode or the AEAD. Do NOT re-capture the file to make this green",
+    assert_eq!(
         fresh.len(),
         V4_IMAGE.len(),
-        first_difference
+        "this build's store is not the version-4 pin's length: the layout of a metadata-free \
+         store changed, which the byte-identity rule forbids"
+    );
+    assert_eq!(&fresh[..8], &V4_IMAGE[..8], "the magic moved");
+    assert_eq!(
+        u16::from_le_bytes([fresh[8], fresh[9]]),
+        VERSION,
+        "the fresh image does not name version {VERSION}"
+    );
+    assert_eq!(
+        &fresh[10..fresh.len() - TRAILER],
+        &V4_IMAGE[10..V4_IMAGE.len() - TRAILER],
+        "this build does not reproduce, byte for byte, the version-4 store its own earlier build \
+         sealed under the same password, salt, nonce seed and master at Kdf::RECOMMENDED. The \
+         header around the version word and the whole ciphertext must agree -- the sealed path \
+         moved (derive_key, nonce_for, encode or the AEAD). Do NOT re-capture the file to make \
+         this green"
+    );
+    assert_ne!(
+        &fresh[fresh.len() - TRAILER..],
+        &V4_IMAGE[V4_IMAGE.len() - TRAILER..],
+        "the AEAD tag is identical under a different AAD: the version word is no longer \
+         authenticated, so a forged version word would not fail the tag"
     );
 
     // 3: the opened v3 store and the fresh v4 store hold the same state.
@@ -401,6 +425,330 @@ fn a_version_3_reservation_is_read_with_its_figures_absent_and_still_resigns() {
          byte-identically to a fresh version-4 store, and the first write re-seals as version {VERSION} \
          with the block retained",
         IMAGE.len()
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Wallet-scoped metadata
+// ---------------------------------------------------------------------------
+
+/// The wallet-meta section's wire width: the count word plus one
+/// `name_len | name | value_len | value` entry per pair. The test suite's
+/// own copy of the layout, so a length assertion below cannot pass by
+/// accident.
+fn meta_section_len(entries: &[(&str, &[u8])]) -> usize {
+    2 + entries.iter().map(|(n, v)| 1 + n.len() + 2 + v.len()).sum::<usize>()
+}
+
+/// The captured version-5 stores open and this build reproduces them byte
+/// for byte.
+///
+/// `testdata/keystore_v5_snapshot.bin` is the v4 pin's exact recipe under
+/// this build's version word: same password, salt, nonce seed, master, calls
+/// and KDF point. Its header around the version word and its whole
+/// ciphertext agree with the v4 capture byte for byte; only the version word
+/// and the AEAD tag differ, because the version word is the AAD. This is the
+/// on-disk form of the byte-identity rule: a metadata-free v5 body is a v4
+/// body.
+///
+/// `testdata/keystore_v5_meta_snapshot.bin` holds the harness's account 0
+/// and two metadata entries -- one namespaced key and one foreign key --
+/// under the harness's fixed entropy at `CHEAP_FOR_TESTS`. The same calls
+/// reproduce it byte for byte, section included, and both captures open
+/// under their passwords without being rewritten.
+#[test]
+fn the_version_5_captures_open_and_are_reproduced_byte_for_byte() {
+    const V5: &[u8] = include_bytes!("../testdata/keystore_v5_snapshot.bin");
+    const V4: &[u8] = include_bytes!("../testdata/keystore_v4_snapshot.bin");
+    const V5_META: &[u8] = include_bytes!("../testdata/keystore_v5_meta_snapshot.bin");
+    const PASSWORD: &[u8] = b"pinned-store-password-not-for-real-use";
+    const SALT: [u8; SALT_LEN] = [0x3C; SALT_LEN];
+    const NONCE_SEED: [u8; NONCE_SEED_LEN] = [0xC3; NONCE_SEED_LEN];
+    const MASTER: [u8; SEED_LEN] = [0x7E; SEED_LEN];
+    let unlock = Unlock { password: PASSWORD, nonce_seed: NONCE_SEED };
+
+    // 1. The metadata-free capture: reproduced byte for byte by the same
+    //    three calls, and the v4 pin differs only where the version word
+    //    puts its mark.
+    let dir = ScratchDir::new("v5-capture");
+    {
+        let mut ks = Keystore::create(
+            dir.path(),
+            &Init { password: PASSWORD, salt: SALT, nonce_seed: NONCE_SEED, kdf: Kdf::RECOMMENDED },
+        )
+        .unwrap_or_else(|e| panic!("{e}"));
+        let m = Secret::new(MASTER);
+        let _durable = ks.adopt_master(&m).unwrap_or_else(|e| panic!("{e}"));
+        ks.add(Account::derive(&m, 0)).unwrap_or_else(|e| panic!("{e}"));
+    }
+    let fresh = dir.snapshot_bytes_under(PASSWORD);
+    let first_difference = fresh.iter().zip(V5.iter()).position(|(a, b)| a != b);
+    assert!(
+        fresh.len() == V5.len() && first_difference.is_none(),
+        "this build does not reproduce, byte for byte, the captured version-5 store: {} bytes \
+         against {}, first difference at byte {:?}. Do NOT re-capture the file to make this green",
+        fresh.len(),
+        V5.len(),
+        first_difference
+    );
+    assert_eq!(&fresh[10..fresh.len() - TRAILER], &V4[10..V4.len() - TRAILER],
+        "the v4 and v5 captures disagree beyond the version word: a metadata-free v5 body must \
+         be byte-identical to a v4 body, and only the version word may move the AEAD tag");
+    assert_eq!(u16::from_le_bytes([fresh[8], fresh[9]]), VERSION);
+    assert_eq!(u16::from_le_bytes([V4[8], V4[9]]), V4_VERSION);
+
+    // It opens under its password, reads no metadata, and is not rewritten.
+    let dir = ScratchDir::new("v5-capture-open");
+    drop(Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}")));
+    write_snapshot(&dir, V5);
+    let ks = Keystore::open(dir.path(), &unlock).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ks.upgraded_from(), None);
+    assert_eq!(
+        ks.wallet_meta_value("app.example.labels").unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "the metadata-free capture read a value"
+    );
+    assert!(ks.view(&mochimo_crypto::derive::derive_account_tag(&Secret::new(MASTER), 0)).unwrap_or_else(|e| panic!("{e}")).is_some());
+    drop(ks);
+    assert_eq!(read_snapshot(&dir), V5, "open rewrote the version-5 capture");
+
+    // 2. The metadata capture, under the harness's fixed entropy.
+    let dir = ScratchDir::new("v5-meta-capture");
+    {
+        let mut ks = keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+        let m = Secret::new(IMPORTED_MASTER);
+        let _durable = ks.adopt_master(&m).unwrap_or_else(|e| panic!("{e}"));
+        ks.add(derived_account_0_of_the_imported_master()).unwrap_or_else(|e| panic!("{e}"));
+        let _durable = ks
+            .set_wallet_meta("app.example.labels", br#"{"1":"Savings","2":"Cold"}"#)
+            .unwrap_or_else(|e| panic!("{e}"));
+        let _durable = ks.set_wallet_meta("other.consumer.key", b"\x00\x01\xff").unwrap_or_else(|e| panic!("{e}"));
+    }
+    let fresh = dir.snapshot_bytes();
+    let first_difference = fresh.iter().zip(V5_META.iter()).position(|(a, b)| a != b);
+    assert!(
+        fresh.len() == V5_META.len() && first_difference.is_none(),
+        "this build does not reproduce, byte for byte, the captured version-5 metadata store: {} \
+         bytes against {}, first difference at byte {:?}. Do NOT re-capture the file to make \
+         this green",
+        fresh.len(),
+        V5_META.len(),
+        first_difference
+    );
+    // The section's width on disk: two entries.
+    assert_eq!(
+        fresh.len(),
+        HEADER + BODY_HEADER + RECORD + TRAILER
+            + meta_section_len(&[
+                ("app.example.labels", br#"{"1":"Savings","2":"Cold"}"#),
+                ("other.consumer.key", b"\x00\x01\xff"),
+            ]),
+        "the capture's length is not one record plus the two-entry section"
+    );
+    // It opens, and both keys read as captured; the foreign key included.
+    let dir = ScratchDir::new("v5-meta-capture-open");
+    drop(keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}")));
+    write_snapshot(&dir, V5_META);
+    let ks = keystore_harness::open(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ks.upgraded_from(), None);
+    assert_eq!(
+        ks.wallet_meta_value("app.example.labels").unwrap_or_else(|e| panic!("{e}")),
+        Some(&br#"{"1":"Savings","2":"Cold"}"#[..]),
+    );
+    assert_eq!(
+        ks.wallet_meta_value("other.consumer.key").unwrap_or_else(|e| panic!("{e}")),
+        Some(&b"\x00\x01\xff"[..]),
+    );
+    assert!(ks.view(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")).is_some());
+    drop(ks);
+    assert_eq!(read_snapshot(&dir), V5_META, "open rewrote the version-5 metadata capture");
+    println!(
+        "  version-5 captures: {} bytes (metadata-free, the v4 pin's recipe at version \
+         {VERSION}) and {} bytes (one account, two meta entries) each open and reproduce byte \
+         for byte",
+        V5.len(),
+        V5_META.len()
+    );
+}
+
+/// Wallet metadata: set, remove and read through a commit, foreign keys
+/// carried verbatim, and every refusal the API makes.
+///
+/// The library stores what one consumer owns and opaque-carries the rest:
+/// two namespaced keys under one owner convention, then a second consumer's
+/// key, each surviving the others' commits byte for byte. An overwrite
+/// replaces only its own name. Removing an absent name succeeds without a
+/// commit: the generation does not move. A name outside the rule -- zero
+/// length, past 255 bytes, a byte outside printable ASCII -- is refused as
+/// `Range` before anything is written, as is a value whose section would
+/// pass the 64 KiB cap.
+#[test]
+fn wallet_meta_round_trips_through_commits_and_refuses_out_of_policy_names() {
+    let dir = ScratchDir::new("wallet-meta");
+    let mut ks = keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+    let generation_at = |ks: &Keystore| ks.generation().unwrap_or_else(|e| panic!("{e}"));
+
+    // 1. Set, read, reopen: the value is on disk under the password.
+    let labels = br#"{"accounts":{}}"#;
+    let _durable = ks.set_wallet_meta("app.example.labels", labels).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.wallet_meta_value("app.example.labels").unwrap_or_else(|e| panic!("{e}")),
+        Some(&labels[..]),
+        "the value did not read back through the writing handle"
+    );
+    assert_eq!(
+        ks.wallet_meta_value("app.example.absent").unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "an absent name read as a value"
+    );
+    drop(ks);
+    let mut ks = reopen("wallet-meta reopen", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.wallet_meta_value("app.example.labels").unwrap_or_else(|e| panic!("{e}")),
+        Some(&labels[..]),
+        "the value did not survive the commit's reopen"
+    );
+
+    // 2. A second consumer's key is carried verbatim through the first
+    //    consumer's commits, and an overwrite replaces only its own name.
+    let _durable = ks.set_wallet_meta("other.consumer.key", b"\x00\x01\xff").unwrap_or_else(|e| panic!("{e}"));
+    let order: &[u8] = b"z";
+    let _durable = ks.set_wallet_meta("app.example.order", order).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ks.wallet_meta_value("other.consumer.key").unwrap(), Some(&b"\x00\x01\xff"[..]));
+    let replaced: &[u8] = b"y";
+    let _durable = ks.set_wallet_meta("app.example.order", replaced).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ks.wallet_meta_value("app.example.order").unwrap(), Some(replaced));
+
+    // 3. Removing an existing name commits; removing an absent one does
+    //    nothing at all.
+    let before = generation_at(&ks);
+    ks.remove_wallet_meta("app.example.order").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(generation_at(&ks), before + 1, "a removal of an existing name did not commit");
+    assert_eq!(ks.wallet_meta_value("app.example.order").unwrap(), None);
+    ks.remove_wallet_meta("app.example.absent").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(generation_at(&ks), before + 1, "removing an absent name moved the generation");
+    drop(ks);
+    let mut ks = reopen("wallet-meta removed", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ks.wallet_meta_value("app.example.order").unwrap(), None, "the removal did not reach disk");
+    assert_eq!(ks.wallet_meta_value("app.example.labels").unwrap(), Some(&labels[..]));
+
+    // 4. The refusals: every out-of-policy name is `Range` naming the rule,
+    //    and writes nothing.
+    let before = generation_at(&ks);
+    let good: &[u8] = b"v";
+    let bad_names: [(&str, &str); 5] = [
+        ("", "a zero-length name"),
+        (&"x".repeat(256), "a 256-byte name"),
+        ("app\nexample", "a control byte in a name"),
+        ("app\u{7f}x", "a DEL byte in a name"),
+        ("app\u{00e9}", "a non-ASCII name"),
+    ];
+    for (name, what) in bad_names {
+        let err = ks.set_wallet_meta(name, good).err().unwrap_or_else(|| panic!("{what} was accepted"));
+        assert!(
+            matches!(err, Error::Range { what: "wallet meta name length" | "wallet meta name byte", .. }),
+            "{what} was not refused as Range naming the name rule: {err:?}"
+        );
+        let err = ks.remove_wallet_meta(name).err().unwrap_or_else(|| panic!("{what} was removed"));
+        assert!(matches!(err, Error::Range { .. }), "{what} was not refused on removal: {err:?}");
+    }
+    assert_eq!(generation_at(&ks), before, "a refused name changed the store");
+
+    // 5. The cap at encode: a section above 64 KiB is refused as Range,
+    //    before anything is sealed.
+    let err = ks.set_wallet_meta("app.example.big", &[0u8; 65536]).err().unwrap_or_else(|| panic!("an oversized value was accepted"));
+    assert!(
+        matches!(err, Error::Range { what: "wallet meta section", max: 65536, .. }),
+        "an oversized value was not refused as Range naming the cap: {err:?}"
+    );
+    assert_eq!(generation_at(&ks), before, "a refused value changed the store");
+    drop(ks);
+
+    // 6. The section's wire width, checked against a real image: two
+    //    entries, one removed above, so exactly two remain.
+    let image = dir.snapshot_bytes();
+    let expect = meta_section_len(&[
+        ("app.example.labels", labels),
+        ("other.consumer.key", b"\x00\x01\xff"),
+    ]);
+    assert_eq!(
+        image.len(),
+        HEADER + BODY_HEADER + TRAILER + expect,
+        "the image length is not the no-meta formula plus the section width"
+    );
+    println!(
+        "  wallet meta: set/remove/read through commits, a foreign key carried verbatim, an \
+         overwrite replacing only its own name, absent removal a no-op, 5 bad names and an \
+         oversized value refused as Range, section width {expect} bytes"
+    );
+}
+
+/// The captured version-4 store upgrades at its first commit, and the meta
+/// section appears only when written.
+///
+/// `testdata/keystore_v4_snapshot.bin` opens as written: no upgrade reported
+/// before a write, and no metadata to read. Its first write -- a metadata
+/// write -- re-seals it as version 5 with the section present and the
+/// account intact; a reopen reads the value and reports no crossing. The
+/// removal commits too, and the section is gone: the image length returns to
+/// the section-free formula.
+#[test]
+fn a_version_4_store_upgrades_at_its_first_commit_and_carries_meta_from_then_on() {
+    const IMAGE: &[u8] = include_bytes!("../testdata/keystore_v4_snapshot.bin");
+    const PASSWORD: &[u8] = b"pinned-store-password-not-for-real-use";
+    const NONCE_SEED: [u8; NONCE_SEED_LEN] = [0xC3; NONCE_SEED_LEN];
+    const MASTER: [u8; SEED_LEN] = [0x7E; SEED_LEN];
+    let unlock = Unlock { password: PASSWORD, nonce_seed: NONCE_SEED };
+
+    let dir = ScratchDir::new("v4-upgrade-meta");
+    drop(keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}")));
+    write_snapshot(&dir, IMAGE);
+    let mut ks = Keystore::open(dir.path(), &unlock).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ks.upgraded_from(), None, "open reported a crossing before any write");
+    assert_eq!(
+        ks.wallet_meta_value("app.example.labels").unwrap_or_else(|e| panic!("{e}")),
+        None,
+        "a version-4 store read a metadata value it cannot hold"
+    );
+    let tag = mochimo_crypto::derive::derive_account_tag(&Secret::new(MASTER), 0);
+    assert!(ks.view(&tag).unwrap_or_else(|e| panic!("{e}")).is_some(), "the v4 pin's account is not viewable");
+
+    // The first write is a metadata write: the upgrade happens under it.
+    let labels: &[u8] = br#"{"accounts":{}}"#;
+    let _durable = ks.set_wallet_meta("app.example.labels", labels).unwrap_or_else(|e| panic!("the first write over a version-4 store was refused: {e}"));
+    assert_eq!(ks.upgraded_from(), Some(V4_VERSION), "the handle does not report the crossing after the first write");
+    drop(ks);
+    let after = dir.snapshot_bytes_under(PASSWORD);
+    assert_eq!(u16::from_le_bytes([after[8], after[9]]), VERSION, "the first write did not re-seal the store as version 5");
+    assert_eq!(
+        after.len(),
+        HEADER + BODY_HEADER + RECORD + TRAILER + meta_section_len(&[("app.example.labels", labels)]),
+        "the re-sealed store is not one record plus the section the write made"
+    );
+
+    // A reopen reads the value; the account rode the upgrade untouched.
+    let mut ks = Keystore::open(dir.path(), &unlock).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ks.upgraded_from(), None, "a store opened at the current version reports a crossing");
+    assert_eq!(ks.wallet_meta_value("app.example.labels").unwrap(), Some(labels));
+    assert!(ks.view(&tag).unwrap_or_else(|e| panic!("{e}")).is_some(), "the account did not ride the upgrade");
+
+    // Removing the name commits, and the section is gone from the image.
+    ks.remove_wallet_meta("app.example.labels").unwrap_or_else(|e| panic!("{e}"));
+    drop(ks);
+    let after = dir.snapshot_bytes_under(PASSWORD);
+    assert_eq!(u16::from_le_bytes([after[8], after[9]]), VERSION);
+    assert_eq!(
+        after.len(),
+        HEADER + BODY_HEADER + RECORD + TRAILER,
+        "the section did not leave the image with the name: a metadata-free v5 body must stay \
+         byte-identical to a v4 body"
+    );
+    let ks = Keystore::open(dir.path(), &unlock).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ks.wallet_meta_value("app.example.labels").unwrap(), None);
+    println!(
+        "  version-4 upgrade: the pin opens unchanged, its first write (a metadata write) \
+         re-seals it as version {VERSION} with the section present, and the removal takes the \
+         section out again"
     );
 }
 
@@ -1187,7 +1535,10 @@ const RECORD: usize = 20 + 1 + 32 + 64 + 20 + 4 + 1 + 4 + 32 + 1 + 8 + 8;
 /// The Poly1305 tag.
 const TRAILER: usize = 16;
 /// The version this build writes.
-const VERSION: u16 = 4;
+const VERSION: u16 = 5;
+/// The version word the captured version-4 file carries, for the pin's own
+/// header check.
+const V4_VERSION: u16 = 4;
 /// The version-3 record (without the 17 figures bytes) and version word, for
 /// the captured version-3 files.
 const V3_RECORD: usize = 20 + 1 + 32 + 64 + 20 + 4 + 1 + 4 + 32;
@@ -1313,9 +1664,9 @@ fn a_version_1_store_is_refused_with_upgrade_not_damage() {
     );
 
     let rendered = format!("{}", err.expect("checked above"));
-    // The message names the current version and that a version-3 store is
-    // read and re-sealed.
-    for needle in ["format version 1", "reads version 4", "re-sealing it as version 4", "FRESH directory", "never by rewriting it in place"] {
+    // The message names the current version and that a version-3 or
+    // version-4 store is read and re-sealed.
+    for needle in ["format version 1", "reads version 5", "re-sealing it as version 5", "FRESH directory", "never by rewriting it in place"] {
         assert!(rendered.contains(needle), "the message does not say {needle:?}: {rendered}");
     }
 }
@@ -2047,16 +2398,16 @@ fn the_version_refusal_names_the_refused_stores_first_account_and_how_to_compare
 // ---------------------------------------------------------------------------
 
 /// `open`'s size check and the parser's length check name the same range
-/// for `keystore image length`: 112 (the empty store) to 12,779,632 (the
-/// cap). A snapshot one byte over the cap is refused by the size check
-/// before the file is read.
+/// for `keystore image length`: 112 (the empty store) to 12,845,168 (the
+/// account cap's image plus a full wallet-meta section). A snapshot one byte
+/// over the cap is refused by the size check before the file is read.
 #[test]
 fn the_image_length_range_names_one_minimum_at_both_gates() {
     let dir = ScratchDir::new("length-range");
     let ks = keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}"));
     drop(ks);
     let mut image = read_snapshot(&dir);
-    image.resize(12_779_632 + 1, 0);
+    image.resize(12_845_168 + 1, 0);
     dir.write_snapshot(&image);
     let err = keystore_harness::open(dir.path()).err();
     assert_eq!(
@@ -2064,12 +2415,12 @@ fn the_image_length_range_names_one_minimum_at_both_gates() {
         Some(Error::Range {
             what: "keystore image length",
             min: 112,
-            max: 12_779_632,
-            got: 12_779_633,
+            max: 12_845_168,
+            got: 12_845_169,
         }),
         "the stat gate did not name the parser's range for an oversized snapshot: {err:?}"
     );
-    println!("  image length: the stat gate names 112..=12779632, the parser's own range, for a 12779633-byte snapshot");
+    println!("  image length: the stat gate names 112..=12845168, the parser's own range, for a 12845169-byte snapshot");
 }
 
 /// `Kdf::checked` names the parameter it refused, with that parameter's

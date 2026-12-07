@@ -1515,9 +1515,213 @@ fn the_startup_refusal_names_the_next_step_only_where_one_exists() {
     let r2 = run_on("cli-next-far", Chain::new(&[(TAG, ChainState::At(addr_at(30), 9))]), &Command::Balance);
     assert_eq!(r2.code, Code::StartupRefused);
     assert_says(&r2, &format!("reconcile 0x{} --advance-to 30", hexs(&TAG)), "refusal, far ahead");
+    // An unfunded account at position 0 is awaiting balance, which opens and
+    // lists calmly rather than refusing.
     let r3 = run_on("cli-next-absent", Chain::new(&[(TAG, ChainState::Absent)]), &Command::Balance);
-    assert_eq!(r3.code, Code::StartupRefused);
+    assert_eq!(r3.code, Code::Ok, "an awaiting account refused startup:\n{}", r3.text);
+    assert_says(&r3, "awaiting balance", "the awaiting listing");
     assert!(!r3.text.contains("In this program"), "a next step was printed for an arm that has none:\n{}", r3.text);
+}
+
+// ---------------------------------------------------------------------------
+// add: accounts stored before they are funded
+// ---------------------------------------------------------------------------
+
+/// The destination form of the store's account, as the balance page prints
+/// it and an operator funds it.
+fn tag_destination() -> String {
+    mochimo_crypto::addr::tag_to_base58(&TAG).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// `add` with no index stores the highest stored index plus one, prints the
+/// destination, the address and the awaiting note, and asks no node.
+#[test]
+fn add_defaults_to_the_highest_stored_index_plus_one() {
+    let (dir, r) = run_on_keeping("cli-add-default", Chain::new(&[]), &Command::Add { account: None });
+    assert_eq!(r.code, Code::Ok, "add refused:\n{}", r.text);
+    let tag1 = mochimo_crypto::derive::derive_account_tag(&master(), 1);
+    let dest1 = mochimo_crypto::addr::tag_to_base58(&tag1).unwrap_or_else(|e| panic!("{e}"));
+    assert_says(&r, "added account 1", "the index it derived");
+    assert_says(&r, "AWAITING BALANCE", "the awaiting note");
+    assert_says(&r, "this account is awaiting balance", "the canonical refusal's phrase, as the note names it");
+    assert_says(&r, &dest1, "the destination, so the account can be funded or shared");
+    assert_says(
+        &r,
+        &hexs(&mochimo_crypto::addr::from_implicit(&tag1)),
+        "the 40-byte address at position 0",
+    );
+    // The store holds the account as an ordinary record at position 0.
+    let ks = reopen("cli add readback", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let view = ks
+        .view(&tag1)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("add did not store the account"));
+    assert_eq!(view.wots_index.get(), 0, "add stored the account away from position 0");
+    assert!(view.pending.is_none() && view.settled.is_none(), "an awaiting record carries a reservation");
+    assert_eq!(view.account_index, Some(1), "the record does not carry the index it was derived at");
+}
+
+/// `add` again takes the next index, so a batch of receive addresses can be
+/// prepared in one sitting; `add --account N` follows an explicit scheme,
+/// and a stored index is refused with the stored account named.
+#[test]
+fn add_takes_an_explicit_index_and_refuses_one_already_stored() {
+    // An explicit index is stored as asked.
+    let r0 = run_on("cli-add-explicit-0", Chain::new(&[]), &Command::Add { account: Some(5) });
+    assert_eq!(r0.code, Code::Ok, "add --account 5 refused:\n{}", r0.text);
+    assert_says(&r0, "added account 5", "the explicit index");
+    // The default then follows the explicit index: 5 + 1. The store here is
+    // built by hand so account 5 is the highest stored index.
+    let (dir1, r1) = {
+        let dir = ScratchDir::new("cli-add-explicit-1");
+        let mut ks = Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}"));
+        let _ = ks.adopt_master(&master()).unwrap_or_else(|e| panic!("{e}"));
+        ks.add(Account::derive(&master(), 5)).unwrap_or_else(|e| panic!("{e}"));
+        let r = cli::run(ks, MeshClient::new(Chain::new(&[])), &Command::Add { account: None });
+        (dir, r)
+    };
+    drop(dir1);
+    assert_eq!(r1.code, Code::Ok, "add after an explicit index refused:\n{}", r1.text);
+    assert_says(&r1, "added account 6", "the default is the highest stored index plus one");
+    // A stored index is refused, with the stored account named and nothing
+    // written a second time.
+    let r2 = run_on(
+        "cli-add-dup",
+        Chain::new(&[]),
+        &Command::Add { account: Some(0) },
+    );
+    assert_eq!(r2.code, Code::Refused, "a duplicate add did not refuse:\n{}", r2.text);
+    assert_says(&r2, "already in this store", "the duplicate refusal");
+    assert_says(&r2, &tag_destination(), "the stored account's destination");
+    assert!(!r2.text.contains("added account"), "the refusal page says added: {}", r2.text);
+    // A store with no master cannot derive, and says so.
+    let dir3 = ScratchDir::new("cli-add-nomaster");
+    let ks3 = Keystore::create(dir3.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}"));
+    let r3 = cli::run(ks3, MeshClient::new(Chain::new(&[])), &Command::Add { account: None });
+    assert_eq!(r3.code, Code::Refused, "{}", r3.text);
+    assert_says(&r3, "no master seed", "the no-master refusal");
+}
+
+/// An awaiting account is refused for every acting command with the calm
+/// named refusal, while `balance` counts it as zero and promotion is a
+/// non-event.
+#[test]
+fn acting_commands_refuse_an_awaiting_account_and_balance_lists_it() {
+    let m = master();
+    let tag1 = mochimo_crypto::derive::derive_account_tag(&m, 1);
+
+    // 1. balance lists the awaiting account as zero, calmly.
+    let dir = {
+        let dir = ScratchDir::new("cli-awaiting-balance");
+        let mut ks = Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}"));
+        let _ = ks.adopt_master(&m).unwrap_or_else(|e| panic!("{e}"));
+        ks.add(Account::derive(&m, 0)).unwrap_or_else(|e| panic!("{e}"));
+        ks.add(Account::derive(&m, 1)).unwrap_or_else(|e| panic!("{e}"));
+        drop(ks);
+        let ks = reopen("cli awaiting balance", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+        let absent = Chain::new(&[(TAG, ChainState::Absent), (tag1, ChainState::Absent)]);
+        let r = cli::run(ks, MeshClient::new(absent), &Command::Balance);
+        assert_eq!(r.code, Code::Ok, "balance did not open:\n{}", r.text);
+        assert_says(&r, "AWAITING BALANCE", "the awaiting note");
+        assert!(
+            r.text.matches("awaiting balance").count() >= 2,
+            "both accounts are not listed as awaiting:\n{}",
+            r.text
+        );
+        dir
+    };
+
+    // 2. send, settle and resign are refused with the named refusal.
+    for (name, cmd) in [
+        ("send", Command::Send(Spend {
+            tag: tag1,
+            dsts: vec![SpendTo { to: TO, reference: [0; ADDR_REF_LEN], amount: Some(1_000) }],
+            fee_total: MFEE,
+            blk_to_live: 0,
+            expect_balance: None,
+        })),
+        ("settle", Command::Settle { tag: tag1 }),
+        ("resign", Command::Resign(Spend {
+            tag: tag1,
+            dsts: vec![SpendTo { to: TO, reference: [0; ADDR_REF_LEN], amount: Some(1_000) }],
+            fee_total: MFEE,
+            blk_to_live: 0,
+            expect_balance: None,
+        })),
+    ] {
+        let (_d, mut ks) = store(name);
+        ks.add(Account::derive(&m, 1)).unwrap_or_else(|e| panic!("{e}"));
+        let absent = Chain::new(&[(TAG, ChainState::Absent), (tag1, ChainState::Absent)]);
+        let r = cli::run(ks, MeshClient::new(absent), &cmd);
+        assert_eq!(r.code, Code::Refused, "{name} on an awaiting account did not refuse:\n{}", r.text);
+        assert_says(&r, "this account is awaiting balance", "the {name} refusal");
+    }
+
+    // 3. Promotion is a non-event: funding the account makes it ordinary on
+    //    the next open, and the store's bytes are untouched by that.
+    let before = dir.snapshot_bytes();
+    let paid = mochimo_crypto::addr::from_implicit(&tag1);
+    let ks = reopen("cli awaiting fund", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(
+        ks,
+        MeshClient::new(Chain::new(&[(TAG, ChainState::Absent), (tag1, ChainState::At(paid, 42))])),
+        &Command::Balance,
+    );
+    assert_eq!(r.code, Code::Ok, "balance after funding refused:\n{}", r.text);
+    assert!(r.text.contains(&tag_destination()) && r.text.contains("in sync"), "the funded account is not in sync:\n{}", r.text);
+    assert_eq!(
+        r.text.matches("awaiting balance").count(),
+        1,
+        "the funded account is still listed as awaiting:\n{}",
+        r.text
+    );
+    assert_eq!(before, dir.snapshot_bytes(), "the promotion wrote to the store");
+}
+
+/// The recovery commands refuse an awaiting account with the calm named
+/// refusal, not with a divergence report: an awaiting account is not
+/// diverged, and there is no move to acknowledge in either direction.
+#[test]
+fn recovery_commands_refuse_an_awaiting_account_by_name() {
+    let m = master();
+    let tag1 = mochimo_crypto::derive::derive_account_tag(&m, 1);
+    for (name, cmd) in [
+        (
+            "reconcile-awaiting",
+            Command::Reconcile { tag: tag1, advance_to: 0 },
+        ),
+        (
+            "rollback-awaiting",
+            Command::Rollback { tag: tag1, rollback_to: 0 },
+        ),
+    ] {
+        let (_d, mut ks) = store(name);
+        ks.add(Account::derive(&m, 1)).unwrap_or_else(|e| panic!("{e}"));
+        let absent = Chain::new(&[(TAG, ChainState::Absent), (tag1, ChainState::Absent)]);
+        let r = cli::run(ks, MeshClient::new(absent), &cmd);
+        assert_eq!(r.code, Code::Refused, "{name} did not refuse:\n{}", r.text);
+        assert_says(&r, "this account is awaiting balance", "the named refusal");
+        assert_says(&r, "no divergence to acknowledge", "why nothing was moved");
+        // The named account's unresolved-tag report is not the page: the
+        // awaiting refusal replaces it.
+        let named_report_lines = r
+            .text
+            .lines()
+            .filter(|l| l.contains(&format!("account {}", hexs(&tag1))) && l.contains("did not resolve this tag"))
+            .count();
+        assert_eq!(named_report_lines, 0, "the awaiting refusal still carries the divergence report:\n{}", r.text);
+    }
+}
+
+/// `add` reads the store and writes it once; no node is asked.
+#[test]
+fn add_asks_no_node() {
+    let chain = Chain::new(&[]);
+    let calls = chain.call_count();
+    let (_dir, ks) = store("cli-add-silent");
+    let r = cli::run(ks, MeshClient::new(chain), &Command::Add { account: None });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_eq!(calls.get(), 0, "add dialed the node {} time(s)", calls.get());
 }
 
 // ---------------------------------------------------------------------------
@@ -1830,8 +2034,9 @@ fn enum_variants(src: &str, header: &str) -> usize {
 
 /// `--node` is required exactly where a node is used, and the help says so.
 ///
-/// `create` and `address` need no node. The rule is `Command::needs_node`,
-/// whose `match` has no wildcard, so a new verb must decide.
+/// `create`, `add` and `address` need no node. The rule is
+/// `Command::needs_node`, whose `match` has no wildcard, so a new verb must
+/// decide.
 ///
 /// Every verb is listed with its minimal argv; the list is checked against
 /// the `Command` variants and the `HELP` verbs so an omission fails. Without
@@ -1839,13 +2044,14 @@ fn enum_variants(src: &str, header: &str) -> usize {
 /// `node: None`; with it every verb parses and keeps it. The usage text is
 /// then checked against the same rule.
 #[test]
-fn only_create_and_address_parse_without_a_node() {
+fn only_create_add_and_address_parse_without_a_node() {
     let tag = prefixed(&TAG);
     let to = prefixed(&TO);
     let hash = "0x18593f2f13964e5e2a07f147a7d706292f5638b3894daff55eecf3b1b812ccaf";
     let cold_claim = ["claim", tag.as_str(), "5"];
-    let verbs: [(&str, Vec<&str>, bool); 26] = [
+    let verbs: [(&str, Vec<&str>, bool); 27] = [
         ("create", vec!["create"], false),
+        ("add", vec!["add"], false),
         ("address", vec!["address"], false),
         ("balance", vec!["balance"], true),
         ("send", vec!["send", &tag, &to, "1"], true),
@@ -1972,10 +2178,10 @@ fn only_create_and_address_parse_without_a_node() {
         }
     }
     assert_eq!(walked, verbs.len(), "the walk did not cover every verb");
-    assert_eq!(without, 2, "exactly create and address run without a node");
+    assert_eq!(without, 3, "exactly create, add and address run without a node");
 
     // The help text must match the parser: the usage line marks the flag
-    // optional and the closing sentence names the two commands that do not
+    // optional and the closing sentence names the three commands that do not
     // require it.
     let usage = args::HELP.lines().next().unwrap_or_default();
     assert!(
@@ -1983,8 +2189,8 @@ fn only_create_and_address_parse_without_a_node() {
         "the usage line does not mark --node optional: {usage:?}"
     );
     assert!(
-        args::HELP.contains("create and address need no `--node`"),
-        "the help's closing sentence no longer says which two commands run without a node"
+        args::HELP.contains("create, add and address need no `--node`"),
+        "the help's closing sentence no longer says which three commands run without a node"
     );
     println!("CLI node requirement: {walked} verb(s) walked, {without} run without a node");
 }
@@ -4601,15 +4807,15 @@ mod pty {
         let has = |name: &str| store.listing().iter().any(|n| n == name);
 
         // A real store, then a copy with version word 2 and no lock. The
-        // current word is 4 and 3 is still readable; 2 is refused.
+        // current word is 5 and 4 and 3 are still readable; 2 is refused.
         let ks = Keystore::create(store.path(), &super::keystore_harness::init())
             .unwrap_or_else(|e| panic!("{e}"));
         drop(ks);
         let mut image = store.snapshot_bytes();
         assert_eq!(
             u16::from_le_bytes([image[8], image[9]]),
-            4,
-            "premise: a fresh store's version word is 4; the flip below assumes the layout"
+            5,
+            "premise: a fresh store's version word is 5; the flip below assumes the layout"
         );
         image[8..10].copy_from_slice(&2u16.to_le_bytes());
         store.write_snapshot(&image);
@@ -4642,7 +4848,7 @@ mod pty {
         assert_eq!(o2.code, Some(3), "create over an existing snapshot did not exit 3.\n--- screen ---\n{}\n--- stderr ---\n{}", o2.screen, o2.stderr);
         assert!(o2.stderr.contains("a keystore already exists") && o2.stderr.contains("snapshot is present"), "the refusal does not name the snapshot:\n{}", o2.stderr);
         assert!(
-            o2.stderr.contains("use a different --dir") && o2.stderr.contains("restore --account N"),
+            o2.stderr.contains("use a different --dir") && o2.stderr.contains("add --account N"),
             "the refusal names no next step:\n{}",
             o2.stderr
         );
@@ -5452,6 +5658,91 @@ mod pty {
         );
     }
 
+    /// `add` through the shipped binary: an account stored before it is
+    /// funded, the awaiting page, the default and explicit indices, the
+    /// duplicate refusal, and an unreachable node that still refuses to
+    /// start. Nothing here dials a working node: `add` needs none, and the
+    /// balance run's node refuses at the socket on purpose, so silence from
+    /// the network is never read as an awaiting account.
+    #[test]
+    fn add_on_a_real_pty_stores_an_account_before_it_is_funded() {
+        use mochimo_crypto::account::Account;
+        let store = ScratchDir::new("pty-add");
+        let dir = store.path().to_string_lossy().into_owned();
+        {
+            let mut ks = Keystore::create(store.path(), &super::keystore_harness::init())
+                .unwrap_or_else(|e| panic!("{e}"));
+            let _ = ks.adopt_master(&master()).unwrap_or_else(|e| panic!("{e}"));
+            ks.add(Account::derive(&master(), 0)).unwrap_or_else(|e| panic!("{e}"));
+        }
+        let tag1 = mochimo_crypto::derive::derive_account_tag(&master(), 1);
+        let dest1 = mochimo_crypto::addr::tag_to_base58(&tag1).unwrap_or_else(|e| panic!("{e}"));
+        let mut prompts = 0usize;
+
+        // 1. `add` with no index: account 1, the page names awaiting balance
+        //    and carries the destination to fund.
+        let io1 = ScratchDir::new("pty-add-io1");
+        let mut s = Session::spawn(io1.path(), &["--dir", dir.as_str(), "add"]);
+        s.expect_prompt("password: ");
+        s.send(PASSWORD);
+        let o1 = s.finish();
+        prompts += o1.prompts;
+        assert_eq!(o1.code, Some(0), "add did not succeed.\n--- screen ---\n{}\n--- stderr ---\n{}", o1.screen, o1.stderr);
+        assert!(o1.stdout.contains("added account 1"), "the page does not name the index:\n{}", o1.stdout);
+        assert!(o1.stdout.contains("AWAITING BALANCE"), "the page does not name the state:\n{}", o1.stdout);
+        assert!(o1.stdout.contains(&dest1), "the page does not carry the destination to fund:\n{}", o1.stdout);
+
+        // 2. `add --account 1`: the stored account is refused with its
+        //    destination named, and nothing is written twice.
+        let io2 = ScratchDir::new("pty-add-io2");
+        let mut s = Session::spawn(io2.path(), &["--dir", dir.as_str(), "add", "--account", "1"]);
+        s.expect_prompt("password: ");
+        s.send(PASSWORD);
+        let o2 = s.finish();
+        prompts += o2.prompts;
+        assert_eq!(o2.code, Some(3), "a duplicate add did not refuse.\n--- stderr ---\n{}", o2.stderr);
+        assert!(o2.stderr.contains("already in this store"), "the refusal does not name the stored account:\n{}", o2.stderr);
+        assert!(o2.stderr.contains(&dest1), "the refusal does not name the stored account's destination:\n{}", o2.stderr);
+
+        // 3. `add` again: the default follows the highest stored index, so
+        //    account 2.
+        let io3 = ScratchDir::new("pty-add-io3");
+        let mut s = Session::spawn(io3.path(), &["--dir", dir.as_str(), "add"]);
+        s.expect_prompt("password: ");
+        s.send(PASSWORD);
+        let o3 = s.finish();
+        prompts += o3.prompts;
+        assert_eq!(o3.code, Some(0), "the second add did not succeed.\n--- stderr ---\n{}", o3.stderr);
+        assert!(o3.stdout.contains("added account 2"), "the default did not follow the highest stored index:\n{}", o3.stdout);
+
+        // 4. `balance` against a node that cannot be reached: the store
+        //    still refuses to start. An unreachable node verifies nothing,
+        //    so silence from the network is never read as "awaiting".
+        let io4 = ScratchDir::new("pty-add-io4");
+        let mut s = Session::spawn(io4.path(), &["--dir", dir.as_str(), "--node", NODE, "balance"]);
+        s.expect_prompt("password: ");
+        s.send(PASSWORD);
+        let o4 = s.finish();
+        prompts += o4.prompts;
+        assert_eq!(o4.code, Some(2), "an unreachable node did not refuse startup.\n--- stderr ---\n{}", o4.stderr);
+        assert!(o4.stderr.contains("WALLET WILL NOT START"), "the refusal is not the startup refusal:\n{}", o4.stderr);
+        assert!(o4.stderr.contains("the chain could not be reached"), "the refusal does not name the unreachable chain:\n{}", o4.stderr);
+
+        // The store on disk agrees, read in this process: three accounts,
+        // every one at key position 0 with no reservation.
+        let ks = Keystore::open(store.path(), &super::keystore_harness::unlock()).unwrap_or_else(|e| panic!("{e}"));
+        let tags = ks.tags().unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(tags.len(), 3, "the store does not hold the three accounts the runs made");
+        for t in &tags {
+            let v = ks.view(t).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+            assert_eq!(v.wots_index.get(), 0, "an account was stored away from position 0");
+            assert!(v.pending.is_none() && v.settled.is_none(), "an awaiting record carries a reservation");
+        }
+        drop(ks);
+
+        println!("tty add: {prompts} prompt(s) answered on a pseudo-terminal across the two adds, the duplicate refusal and the offline refusal");
+    }
+
 }
 
 // ===========================================================================
@@ -6073,18 +6364,18 @@ fn status_and_balance_render_the_reserved_figures_on_their_own_lines_beside_the_
 }
 
 /// A migrated store says its figures were not recorded, and its first write
-/// re-seals it as version 4.
+/// re-seals it as the current format version.
 ///
 /// From a captured version-3 reservation: `status` and `balance` say the
 /// figures were not recorded under format version 3, print no upgrade line,
 /// and leave the file unchanged. The `settle` that lands it is the first
-/// write; its page says the store is now format version 4 and older builds
-/// cannot open it, and the version word is 4. A following `status` has no
+/// write; its page says the store is now format version 5 and older builds
+/// cannot open it, and the version word is 5. A following `status` has no
 /// upgrade line. Each command runs in a fresh process.
 #[test]
 fn a_migrated_store_says_its_figures_were_not_recorded_and_is_resealed_by_its_first_write() {
     const IMAGE: &[u8] = include_bytes!("../testdata/keystore_v3_reserved_snapshot.bin");
-    const UPGRADE: &str = "written in format version 4";
+    const UPGRADE: &str = "written in format version 5";
     let dir = ScratchDir::new("p13-migrated");
     drop(keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}")));
     dir.write_snapshot(IMAGE);
@@ -6110,14 +6401,14 @@ fn a_migrated_store_says_its_figures_were_not_recorded_and_is_resealed_by_its_fi
     assert!(settle.text.contains(UPGRADE) && settle.text.contains("older build"), "the command that made the first write did not announce the crossing:\n{}", settle.text);
     assert!(settle.index == 1 && !settle.pending, "settle left the store in the wrong state");
     let after = dir.snapshot_bytes();
-    assert_eq!(u16::from_le_bytes([after[8], after[9]]), 4, "the first write did not re-seal the store as version 4");
-    assert_eq!(after.len(), 51 + 45 + 195 + 16, "one version-4 record");
+    assert_eq!(u16::from_le_bytes([after[8], after[9]]), 5, "the first write did not re-seal the store as version 5");
+    assert_eq!(after.len(), 51 + 45 + 195 + 16, "one record, no meta section");
 
     let again = p10_child_session_run(dir.path(), "status", 4_000_000, 1, 100, None);
     assert_eq!(again.code, 0, "{}", again.text);
     assert!(again.text.contains("in sync"), "{}", again.text);
-    assert!(!again.text.contains(UPGRADE), "a store opened at version 4 printed the upgrade line:\n{}", again.text);
-    println!("  migrated store: status and balance say not recorded and write nothing; settle makes the first write, announces version 4; the next status is quiet");
+    assert!(!again.text.contains(UPGRADE), "a store opened at the current version printed the upgrade line:\n{}", again.text);
+    println!("  migrated store: status and balance say not recorded and write nothing; settle makes the first write, announces version 5; the next status is quiet");
 }
 
 // ---------------------------------------------------------------------------
@@ -6841,10 +7132,18 @@ fn every_command_that_opens_the_wallet_renders_the_diverged_report() {
     assert_says(&r, "did not resolve this tag", "balance lists the diverged account");
 }
 
-/// A store where no account reconciles refuses outright (`StartupRefusal`).
+/// A store where no account reconciles and none is awaiting refuses outright
+/// (`StartupRefusal`). The account sits past position 0 on purpose: at
+/// position 0 the same chain answer is an awaiting account, which opens
+/// (`a_store_of_only_awaiting_accounts_opens`).
 #[test]
 fn a_store_where_no_account_reconciles_still_refuses_outright() {
-    let (_dir, ks) = store("cli-partition-none");
+    let (dir, ks) = store("cli-partition-none");
+    let mut ks = ks;
+    let _ = ks.persist_advance_to(&TAG, mochimo_crypto::account::WotsIndex::ZERO.advanced().unwrap_or_else(|e| panic!("{e}")))
+        .unwrap_or_else(|e| panic!("{e}"));
+    drop(ks);
+    let ks = reopen("cli-partition-none", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
     let r = cli::run(
         ks,
         MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])),
@@ -6852,6 +7151,22 @@ fn a_store_where_no_account_reconciles_still_refuses_outright() {
     );
     assert_eq!(r.code, Code::StartupRefused, "a store with no operable account opened:\n{}", r.text);
     assert_says(&r, "WALLET WILL NOT START", "the whole-store refusal");
+}
+
+/// A store of only awaiting accounts opens and lists them: preparation is
+/// never blocked by a reconciliation refusal.
+#[test]
+fn a_store_of_only_awaiting_accounts_opens() {
+    let (_dir, ks) = store("cli-partition-awaiting");
+    let r = cli::run(
+        ks,
+        MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])),
+        &Command::Balance,
+    );
+    assert_eq!(r.code, Code::Ok, "a store of only awaiting accounts did not open:\n{}", r.text);
+    assert_says(&r, "awaiting balance", "the awaiting account is listed calmly");
+    assert_says(&r, &tag_destination(), "the destination is printed, so the account can be funded");
+    assert!(!r.text.contains("WALLET WILL NOT START"), "{}", r.text);
 }
 
 /// Paying the emptied account from its sibling restores it, and it settles.

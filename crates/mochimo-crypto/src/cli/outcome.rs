@@ -18,7 +18,7 @@ use crate::mesh::{codec, ChainTip, TxId};
 use crate::tx::wire::Destination;
 use crate::addr::{Address, Tag};
 use crate::recon::{AccountStatus, Divergence, RestoreFailure, RestoredAccount};
-use crate::wallet::{Settlement, StartupRefusal};
+use crate::wallet::{AwaitingBalance, Settlement, StartupRefusal};
 use crate::Error;
 
 use super::address::Held;
@@ -36,7 +36,7 @@ pub struct AccountLine {
 /// What the store said about its own format version: `Some(from)` when this
 /// invocation rewrote an older version in place.
 ///
-/// A version-3 store is re-sealed as version 4 by its first commit, after
+/// A version-3 or 4 store is re-sealed as version 5 by its first commit, after
 /// which older builds can no longer read it, so the command that made the
 /// change reports it. `None` for every store that was not rewritten under
 /// this handle, including any store opened only by a read-only command.
@@ -223,8 +223,12 @@ pub struct MempoolRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     // ---- the store, read ------------------------------------------------
-    /// Every account and what reconciliation made of it.
-    Balance { accounts: Vec<AccountLine> },
+    /// Every account and what reconciliation made of it, and every account
+    /// stored before it is funded.
+    Balance {
+        accounts: Vec<AccountLine>,
+        awaiting: Vec<AwaitingBalance>,
+    },
     /// Every account the store holds, from records alone.
     Accounts { held: Vec<Held> },
     /// One stored account's destination and current ledger address.
@@ -241,6 +245,8 @@ pub enum Outcome {
     },
 
     // ---- the store, written ---------------------------------------------
+    /// `add` stored an account before it is funded.
+    Added(super::add::Added),
     /// `restore` found the index on the chain.
     Restored {
         account: u32,
@@ -289,6 +295,11 @@ pub enum Outcome {
     // ---- one account, and the whole store, reconciled now ---------------
     /// `status` compared one account against the chain and got an answer.
     Status { tag: Tag, status: AccountStatus },
+    /// `status` on an account stored before it is funded: the chain's fresh
+    /// answer is still "account not found", and the record's shape makes it
+    /// awaiting balance. The page is the calm one; the position-0 address is
+    /// how the account gets funded.
+    StatusAwaiting { tag: Tag, address: Address },
     /// `status` found a divergence. This answers the question rather than
     /// refusing the command, so it exits 0 with the same report a refusal
     /// prints.

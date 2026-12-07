@@ -10,7 +10,7 @@ This document describes the wallet as it ships. Every numeric claim that a fixtu
 2. [Addresses and tags](#addresses-and-tags)
 3. [Transactions](#transactions)
 4. [Seed derivation and mnemonic](#seed-derivation-and-mnemonic)
-5. [The keystore file (format version 4)](#the-keystore-file-format-version-4)
+5. [The keystore file (format version 5)](#the-keystore-file-format-version-5)
 6. [Reservation, signing and reconciliation](#reservation-signing-and-reconciliation)
 7. [The Mesh API client and the command-line wallet](#the-mesh-api-client-and-the-command-line-wallet)
 8. [Invariants](#invariants)
@@ -842,7 +842,7 @@ The export is the **browser extension's**, not this wallet's. Its `toPhrase` has
 
 The *entropy* round trips; the *seed* does not (group F).
 
-**This wallet has no export, and keeps nothing a phrase could be rebuilt from.** The store holds the 32-byte master seed and the per-account records tabulated in [The keystore file](#the-keystore-file-format-version-4); there is no entropy field in the body header or in a record, and `create` uses the entropy it draws only to make the words, derives the seed from the phrase itself, and passes the entropy on to nothing — it lives in a `ZeroizeOnDrop` value that is overwritten when the command returns. No command in [The command line](#the-command-line) reads a phrase out. `mnemonic::phrase_from_seed_as_entropy` is on the library surface only so that `F-create-not-inverse` can pin that it and `master_seed_from_phrase` are not inverses; its only caller is the harness that replays that vector. **The twenty-four words are the operator's own copy, and the store cannot reproduce them**, which `create` says when it shows them.
+**This wallet has no export, and keeps nothing a phrase could be rebuilt from.** The store holds the 32-byte master seed and the per-account records tabulated in [The keystore file](#the-keystore-file-format-version-5); there is no entropy field in the body header or in a record, and `create` uses the entropy it draws only to make the words, derives the seed from the phrase itself, and passes the entropy on to nothing — it lives in a `ZeroizeOnDrop` value that is overwritten when the command returns. No command in [The command line](#the-command-line) reads a phrase out. `mnemonic::phrase_from_seed_as_entropy` is on the library surface only so that `F-create-not-inverse` can pin that it and `master_seed_from_phrase` are not inverses; its only caller is the harness that replays that vector. **The twenty-four words are the operator's own copy, and the store cannot reproduce them**, which `create` says when it shows them.
 
 ### Pinned values (group F)
 
@@ -915,7 +915,7 @@ The `componentsGenerator` scheme is present but dead on this path: it re-reads s
 
 ---
 
-## The keystore file (format version 4)
+## The keystore file (format version 5)
 
 A keystore is a directory holding three files:
 
@@ -936,8 +936,8 @@ No fixture group covers this file. The fixture corpus pins protocol bytes; the k
 | region | offset | length | encrypted |
 | --- | --- | --- | --- |
 | plaintext header | 0 | 51 | no — and it is the AEAD's additional authenticated data |
-| ciphertext | 51 | `45 + 195 * count` | yes |
-| AEAD tag | `51 + 45 + 195 * count` | 16 | n/a |
+| ciphertext | 51 | `45 + 195 * count`, then an optional wallet-meta section ([The wallet-scoped metadata](#the-wallet-scoped-metadata-version-5)) | yes |
+| AEAD tag | `51 + 45 + 195 * count` plus the wallet-meta section's length, when one is present | 16 | n/a |
 
 The AEAD is ChaCha20-Poly1305, which is a stream cipher with a detached tag, so the ciphertext is exactly as long as the plaintext it covers. The tag is Poly1305 over the ciphertext with all 51 header bytes as associated data.
 
@@ -946,7 +946,7 @@ The AEAD is ChaCha20-Poly1305, which is a stream cipher with a detached tag, so 
 | field | offset | width | value |
 | --- | --- | --- | --- |
 | `magic` | 0 | 8 | ASCII `MCMKSTOR` |
-| `version` | 8 | 2 | u16, `4` for what this build writes |
+| `version` | 8 | 2 | u16, `5` for what this build writes |
 | `kdf_id` | 10 | 1 | u8, `1` = Argon2id version 0x13 |
 | `m_cost_kib` | 11 | 4 | u32, Argon2 memory cost in KiB |
 | `t_cost` | 15 | 4 | u32, Argon2 passes |
@@ -1000,7 +1000,7 @@ The decrypted body is a 45-byte body header followed by `count` records.
 | `master_present` | 12 | 1 | 0 or 1 |
 | `master` | 13 | 32 | the master seed; enforced all-zero when `master_present == 0` |
 
-Records begin at body offset 45 (image offset 96), are 195 bytes each, and are sorted by tag strictly ascending with no duplicates.
+Records begin at body offset 45 (image offset 96), are 195 bytes each, and are sorted by tag strictly ascending with no duplicates. In a version-5 image they are followed by an optional wallet-scoped metadata section, described in its own subsection below; in versions 3 and 4 nothing follows the records.
 
 ### The record (195 bytes)
 
@@ -1043,6 +1043,39 @@ A record can never hold an open and a settled block at once: there is one state 
 
 Nothing on the signing path reads the figures. Re-signing a reserved key takes only `spent_index` and `digest` from the record.
 
+### The wallet-scoped metadata (version 5)
+
+Version 5 adds one wallet-scoped metadata space inside the sealed image. It exists for the GUI wallet, which wants to keep presentation data such as account labels where one password protects it and where moving, copying or backing up the store carries it along, instead of in a cleartext file beside the store. The library stores what affects wallet correctness and opaque-carries what one consumer owns: values are bytes the library never interprets, validates or prunes, so a consumer's document format can evolve without a library release, and every consumer handles its own dangling references inside its own document. There are no metadata commands in the command line: the CLI stays about accounts and money.
+
+**Layout.** The section rides the AEAD body, after the records, so it is encrypted by construction — one password protects it, and the metadata travels inside the single store file. A section is at most 65,536 bytes, its count word included, and is omitted entirely when the metadata is empty. That omission is the format's own compatibility rule: a metadata-free version-5 body is byte-identical to a version-4 body, and only the version word (and, because the version word is part of the AAD, the AEAD tag over it) differs between a v4 file and the v5 file the same calls and fixed entropy produce.
+
+```
+meta_count u16, then meta_count entries sorted by name byte-ascending:
+  name_len u8 | name | value_len u16 | value
+```
+
+A name is printable ASCII (bytes 0x20..=0x7E), 1..=255 bytes long; the length is one byte on the wire. A value is any byte string, 0..=65,535 bytes, opaque to the library. Both widths are fixed, the count word is included in the cap, and every read is bounded before it happens, as everywhere else in the format.
+
+**The name rule and the naming convention.** The printable-ASCII rule is enforced at parse and at encode, so every name the library stores can be re-emitted canonically and no name can smuggle a control byte into the section. What names *mean* is governed by convention only, not by a registry: each consumer namespaces its own keys and other consumers' keys are carried verbatim through its commits, so sharing one file never corrupts another consumer's data. The convention is reverse-DNS style, by example: the wallet GUI stores its account labels under `app.example.labels`, whose value is that consumer's own document — its shape is its business. A second consumer would store under `app.other.key`. A key exists when a value is stored under it; the library has no typed accessors, no key registry, no per-account scope, and one in-memory map from name to value is its entire metadata vocabulary.
+
+**Duplicates are tolerated; names are not.** A hand-written section may carry a name twice, or entries out of order. On read the last entry for a name wins — the in-memory map is the truth, and the canonical rewrite emits one sorted entry per name. Tolerance is the rule because metadata is presentation data, and a duplicated name must not strand a store. A name that breaks the rule, by contrast, refuses the whole file as corrupt at the offset where parsing stopped, as does a section that runs out of bytes mid-entry or carries bytes past its declared entry count.
+
+**The cap is enforced in both directions.** At encode, a commit whose section would pass 65,536 bytes is refused as a range error and nothing is written. At parse, a section longer than 65,536 bytes refuses the whole file as the same range error, before any record byte is read. Neither direction can produce or accept an out-of-policy file.
+
+**The API.** Three keystore methods:
+
+| method | what it does |
+| --- | --- |
+| `set_wallet_meta(name, value)` | insert or overwrite, then one ordinary commit — whole-image rewrite, generation bump, fresh nonce. It always commits, so crash safety matches every other keystore write. |
+| `remove_wallet_meta(name)` | remove and commit. Removing an absent name succeeds and does nothing: no commit, the generation does not move. |
+| `wallet_meta_value(name)` | read the value under a name, if any, exactly as it was written. |
+
+A name outside the rule is refused as a range error naming the length or the offending byte, before anything is sealed. A value that would push the section past the cap is refused the same way. Nothing else validates a value: the library refuses to know what one is.
+
+**The wallet mirrors.** The wallet session exposes the same three names as one-line delegations to the inner keystore, the writes taking `&mut self` and the read taking `&self`. The mirror exists because a live session owns the keystore by value: without it, every metadata edit would cost take-store plus a full re-reconciliation of every account over the network. The mirrors touch no reconciled session state, so a mid-session write cannot desync the accounts view — an edit persists as a local commit while the session stays open.
+
+**Version 4 stores.** A version-4 store opens as written, with no metadata, and upgrades at its first commit — a metadata write, an account added, a position advanced, whichever comes first — through the same re-seal the version-3 path uses. Until that write the file on disk is untouched and still version 4. The meta section appears only when a name is written and leaves with its last removal.
+
 ### Sizes
 
 ```
@@ -1056,24 +1089,25 @@ image_len(count) = 51 + 45 + 195 * count + 16
 | body header | 45 |
 | record | 195 |
 | tag | 16 |
+| wallet-meta section cap | 65,536 |
 | `MIN_IMAGE_LEN` — an empty store's image | 112 |
 | maximum accounts | 65,536 |
-| cap image — `image_len(65536)` | 12,779,632 |
+| cap image — `image_len(65536)` with a full section | 12,845,168 |
 | one derived account | 307 |
 | two accounts | 502 |
 
 A version-3 image is `112 + 178 * count`, so an image holding one record is 290 bytes there. `MIN_IMAGE_LEN` is the same 112 for both, because it carries no record term. It is the value the header read reports as the minimum of its length range; it is not a floor the parser enforces, and an image shorter than 112 bytes is refused as corrupt by the framing checks rather than as out of range.
 
-An image longer than 12,779,632 bytes is refused as a range error before anything else. The snapshot's length is also checked against that ceiling from its `stat` before the file is read; that earlier check reports the same error name with the same range, 112 to 12,779,632.
+An image longer than 12,845,168 bytes — the account cap's image plus a full wallet-meta section — is refused as a range error before anything else. The snapshot's length is also checked against that ceiling from its `stat` before the file is read; that earlier check reports the same error name with the same range, 112 to 12,845,168.
 
 ### What the parser refuses, in order
 
 Header stage, before any key is derived:
 
-1. total length above 12,779,632 — range error naming `keystore image length`.
+1. total length above 12,845,168 — range error naming `keystore image length`.
 2. fewer than 16 bytes for the tag — corrupt at `tag`.
 3. `magic` not `MCMKSTOR` — corrupt at `magic`, offset 0.
-4. `version` not 4 and not 3 — unsupported version, carrying the version read, the version written, and, for a version-1 or version-2 file, that file's first account.
+4. `version` not 5, 4 or 3 — unsupported version, carrying the version read, the version written, and, for a version-1 or version-2 file, that file's first account.
 5. `kdf_id` not 1 — unsupported version, carrying the id read and the id supported, naming no account.
 6. `m_cost_kib`, `t_cost` or `p_cost` above its ceiling, or parameters Argon2 rejects — range error naming the field.
 7. ciphertext shorter than 45 bytes — corrupt at `ciphertext shorter than a body header`, offset 51.
@@ -1085,7 +1119,7 @@ Body stage, over authenticated bytes. Offsets in these refusals are measured fro
 1. `master_present == 0` with any non-zero `master` byte — corrupt at `master seed present flag is 0 with non-zero bytes`.
 2. `master_present` not 0 or 1 — corrupt at `master seed present flag is not 0 or 1`.
 3. `count` above 65,536 — range error naming `keystore account count`.
-4. body length not equal to `45 + record_width * count`, where the record width is 195 for a version-4 image and 178 for a version-3 one — corrupt at `image length disagrees with count`.
+4. body length not equal to `45 + record_width * count` for a version-3 or version-4 image, where the record width is 195 for version 4 and 178 for version 3 — corrupt at `image length disagrees with count`. For a version-5 image the same base length must hold and the remainder past it — the wallet-meta section — may not exceed 65,536 bytes: a shorter body is corrupt at the same name, and a longer section is a range error naming `wallet meta section`, refused before any record byte is read.
 
 Then, per record, in this order:
 
@@ -1093,7 +1127,7 @@ Then, per record, in this order:
 6. `figures` flag 0 with a non-zero `reserved_balance` or `blk_to_live` — corrupt at `figures not zero while figures == 0`.
 7. `figures` flag not 0 or 1 — corrupt at `figures flag`.
 8. `pending == 0` with a non-zero `spent_index`, a non-zero `digest`, or a non-zero `figures` flag — corrupt at `pending fields not zero while pending == 0`.
-9. `pending == 1`, or `pending == 2` in a version-4 record, with `spent_index + 1 != wots_index` — corrupt at `pending index does not precede wots_index by one`. The relation holds in both occupied states.
+9. `pending == 1`, or `pending == 2` in a version-4 or version-5 record, with `spent_index + 1 != wots_index` — corrupt at `pending index does not precede wots_index by one`. The relation holds in both occupied states.
 10. any other `pending` byte, and `pending == 2` in a version-3 record — corrupt at `pending flag`.
 11. `kind` not 0, 1 or 2 — corrupt at `kind`.
 12. a derived record whose `body` padding is not 28 zero bytes — corrupt at `derived body padding not zero`.
@@ -1103,21 +1137,27 @@ Then, per record, in this order:
 
 The figures rules run before the state-byte rules, so a record with no block and a `figures` byte of 2 is refused as a bad figures flag rather than as a dirty state-0 record. Rules 12 to 15 are per kind, so exactly one kind's checks run per record.
 
-Finally, any byte left after `count` records — corrupt at `trailing bytes`. The body-length equality already fixes the body's length, so this is a belt rather than a reachable refusal.
+Finally, in a version-5 image only, the wallet-meta section, over authenticated bytes, in this order:
+
+16. `meta_count` entries whose bytes run out mid-entry, or a name length or value length the section does not hold — corrupt, naming which, at the offset where parsing stopped.
+17. a zero-length name, or a name byte outside printable ASCII — corrupt at `wallet meta name length` or `wallet meta name is not printable ASCII`.
+18. bytes left in the section after `meta_count` entries — corrupt at `wallet meta trailing bytes`.
+
+Entries are not required to be sorted or unique: the last entry for a name wins, the in-memory map is the truth, and the next commit emits one sorted entry per name (see [The wallet-scoped metadata](#the-wallet-scoped-metadata-version-5)). The section's length cap is refused earlier, as a range error, before any record byte is read.
 
 Every corrupt refusal carries an offset and never a byte of the file. The parser indexes nothing; every read is a bounded take that fails with the offset it stopped at, so a truncated or malformed image refuses rather than panicking.
 
-The encoder refuses the same two representable inconsistencies on the way out — records not strictly ascending, and an occupied block whose `spent_index + 1` is not `wots_index` — under the same wording the parser uses, plus one refusal that is the encoder's alone: a record carrying both an open and a settled block. It also refuses more than 65,536 records as a range error.
+The encoder refuses the same two representable inconsistencies on the way out — records not strictly ascending, and an occupied block whose `spent_index + 1` is not `wots_index` — under the same wording the parser uses, plus one refusal that is the encoder's alone: a record carrying both an open and a settled block. It also refuses more than 65,536 records as a range error, a meta section above 65,536 bytes as one naming `wallet meta section`, and a meta name that breaks the name rule as corrupt.
 
 ### Canonical encoding
 
-One state has exactly one image. The padding is enforced zero, an absent master is 32 enforced-zero bytes, an unoccupied block is 53 enforced-zero bytes across `spent_index`, `digest`, `figures` and the two u64, tag order is enforced, and the widths are fixed. Given the same state, the same KDF parameters, the same salt and the same nonce seed, the encoder produces byte-identical files.
+One state has exactly one image. The padding is enforced zero, an absent master is 32 enforced-zero bytes, an unoccupied block is 53 enforced-zero bytes across `spent_index`, `digest`, `figures` and the two u64, tag order is enforced, and the widths are fixed. The wallet-meta section is emitted from the in-memory map — one entry per name, sorted byte-ascending, the count word included, the whole section omitted when the map is empty — so a duplicate or an out-of-order entry a file carried cannot survive a rewrite. Given the same state, the same KDF parameters, the same salt and the same nonce seed, the encoder produces byte-identical files.
 
 ### Version 3 stores
 
-A version-3 snapshot opens. Its plaintext header has the same eight fields at the same offsets, so one key derivation and one AEAD path serve both versions; only the record width differs, 178 instead of 195. A version-3 record ends at the digest, and its reservation's figures are read as *not recorded* rather than as zeros.
+A version-3 snapshot opens. Its plaintext header has the same eight fields at the same offsets, so one key derivation and one AEAD path serve every version; only the record width differs, 178 instead of 195. A version-3 record ends at the digest, and its reservation's figures are read as *not recorded* rather than as zeros. A version-4 snapshot opens the same way with 195-byte records and no meta section.
 
-`open` never rewrites the snapshot. The handle remembers which version it read; the first commit under that handle — an account added, a position advanced, a spend reserved, a settle recorded, a master adopted, whichever comes first — seals version 4 under the next generation, so that image's nonce is fresh by construction. Until that write the file on disk is untouched and still version 3. After it, the handle reports that it crossed from 3, and the command that made the write says so on its page.
+`open` never rewrites the snapshot. The handle remembers which version it read; the first commit under that handle — an account added, a position advanced, a spend reserved, a settle recorded, a master adopted, a name stored in the wallet metadata, whichever comes first — seals version 5 under the next generation, so that image's nonce is fresh by construction. Until that write the file on disk is untouched and still the version it opened at. After it, the handle reports that it crossed, and the command that made the write says so on its page.
 
 The crossing is one way: a build older than this one no longer opens the re-sealed file, and the advice it gives is the advice it has for any version it cannot read — re-add the accounts into a fresh directory, which for an open reservation costs that key a second signature. This build, meeting a version word above the one it writes, says instead that a newer build wrote the store, to open it with a build at least that new, and not to rewrite it or re-add its accounts elsewhere.
 
@@ -1185,7 +1225,7 @@ The build refuses to compile for any target that is neither Unix nor Windows.
 
 ### The captured images
 
-Five real files are kept and read by the test suite. They are recordings of what this crate's encoders wrote, not oracle data, and they are never re-captured.
+Seven real files are kept and read by the test suite. They are recordings of what this crate's encoders wrote, not oracle data, and they are never re-captured.
 
 | file | size | parameters | role |
 | --- | --- | --- | --- |
@@ -1193,7 +1233,9 @@ Five real files are kept and read by the test suite. They are recordings of what
 | `keystore_v2_snapshot.bin` | 410 | — | a version-2 file: refused, and the source of the first-account naming |
 | `keystore_v3_snapshot.bin` | 290 | 65536/3/1 | the version-3 read path, one derived account |
 | `keystore_v3_reserved_snapshot.bin` | 290 | 8/1/1 | a version-3 file with a reservation open: the not-recorded figures arm |
-| `keystore_v4_snapshot.bin` | 307 | 65536/3/1 | the version-4 image this build must reproduce byte for byte |
+| `keystore_v4_snapshot.bin` | 307 | 65536/3/1 | the version-4 image: reproduced byte for byte apart from the version word and the tag it authenticates |
+| `keystore_v5_snapshot.bin` | 307 | 65536/3/1 | the version-4 pin's recipe under the version-5 word: metadata-free, its body byte-identical to the v4 pin's, reproduced byte for byte |
+| `keystore_v5_meta_snapshot.bin` | 380 | 8/1/1 | a version-5 store with two meta entries — one namespaced key, one foreign key — reproduced byte for byte, section included |
 
 The two published vectors the primitives are replayed against are RFC 9106 §5.3 for Argon2id and RFC 8439 §2.8.2 for ChaCha20-Poly1305, and the RFC texts are carried in the tree so the replayed literals have their provenance on disk.
 
@@ -1217,7 +1259,7 @@ Each account record is 195 bytes. The last 58 bytes are the position and the res
 | 179..187 | 8 | `reserved_balance` — nanoMochimo | u64 little-endian |
 | 187..195 | 8 | `blk_to_live` | u64 little-endian |
 
-A version-3 record is 178 bytes and ends at the digest. A reservation read out of one has its figures declared absent rather than read as zero; re-encoding it under version 4 writes figures flag 0 with both values zero, so an absent pair is produced both by the version-3 read and by a version-4 record whose flag is 0.
+A version-3 record is 178 bytes and ends at the digest. A reservation read out of one has its figures declared absent rather than read as zero; re-encoding it under the current version writes figures flag 0 with both values zero, so an absent pair is produced both by the version-3 read and by a current-version record whose flag is 0.
 
 ### The three states
 
@@ -1241,7 +1283,7 @@ The parser applies every rule below, the figures rules first and then the state-
 | figures flag is 0 or 1 | `figures flag` |
 | state 0 requires `spent_index`, `digest` and the figures flag all zero | `pending fields not zero while pending == 0` |
 | states 1 and 2 require `spent_index + 1 == wots_index` | `pending index does not precede wots_index by one` |
-| the state byte is 0, 1 or 2; state 2 only in a version-4 record | `pending flag` |
+| the state byte is 0, 1 or 2; state 2 only in a version-4 or version-5 record | `pending flag` |
 | a record never holds an open and a settled block together | `both an open and a settled reservation in one record` |
 
 The last rule is the encoder's alone: no state byte encodes both blocks, so the parser has no counterpart for it.
@@ -1257,7 +1299,7 @@ The last rule is the encoder's alone: no state byte encodes both blocks, so the 
 
 All four also refuse `NoSuchAccount` for a tag the store does not hold, and `persist_advance` refuses `Range` rather than wrapping when the stored position is already at the ceiling.
 
-Every transition is one whole-snapshot rewrite through the four-step commit described in [The keystore file](#the-keystore-file-format-version-4). In-memory state is applied only after those four steps return `Ok`, and a failure at any of them poisons the handle: every later call that reads or writes store state returns `Error::Poisoned`.
+Every transition is one whole-snapshot rewrite through the four-step commit described in [The keystore file](#the-keystore-file-format-version-5). In-memory state is applied only after those four steps return `Ok`, and a failure at any of them poisons the handle: every later call that reads or writes store state returns `Error::Poisoned`.
 
 `persist_advance` and `persist_advance_to` return an `AdvanceReceipt`. `persist_rollback_to` returns the position now stored. `persist_settled` returns `()`. Slots the write does not name keep both of their own blocks.
 
@@ -1476,9 +1518,11 @@ The `Behind` report then adds, to the causes it already names, that this store r
 
 #### The wallet gate
 
-`Wallet::open(store, client, master)` is the only constructor. It reconciles every account in the store, collects every failure rather than stopping at the first, and **partitions**: the wallet it returns carries the accounts the chain confirmed with their status, and the accounts it could not explain with their `Divergence`. Every operation on an account in the second set is refused by name and renders that account's whole report. `StartupRefusal { diverged: Vec<Divergence>, accounts: usize }` is returned when **no** account reconciled, which is a store offering no action at all; a store holding no accounts opens. A derived account needs the master seed and an imported account needs nothing beyond its stored root; a derived account with no master is a refusal, not a skip. A wallet that exists has at least one reconciled account, and acts only on reconciled accounts; the diverged accounts are reported on every page.
+`Wallet::open(store, client, master)` is the only constructor. It reconciles every account in the store, collects every failure rather than stopping at the first, and **partitions** in three: the wallet it returns carries the accounts the chain confirmed with their status, the accounts it is **awaiting balance** for, and the accounts it could not explain with their `Divergence`. Every operation that would act on an account in either of the last two sets is refused by name — a diverged account with that account's whole report, an awaiting one with "this account is awaiting balance". `StartupRefusal { diverged: Vec<Divergence>, accounts: usize }` is returned only when **every** account is in the diverged set, which is a store offering no explanation at all; a store holding no accounts opens, and so does a store whose only accounts are awaiting balance. A derived account needs the master seed and an imported account needs nothing beyond its stored root; a derived account with no master is a refusal, not a skip. A wallet that exists acts only on reconciled accounts; the diverged accounts are reported on every page, and `balance` lists the awaiting ones among them.
 
-A never-funded account is refused: the node's code 4 cannot separate never funded from emptied, from a failed lookup, from the wrong chain, and from the wrong seed, so nothing acts on it. Sibling accounts are unaffected, and a store whose only account is in this state does not open. The endpoint itself distinguishes only the three states in [The emptied-account window](#the-emptied-account-window); never funded, the wrong chain and the wrong seed all appear as the first of them.
+**Awaiting balance.** An account can be stored before it is funded: `create` does it for account 0, and `add` (below) does it for any derived index. At open, an account whose stored key position is 0, which holds neither an open spend reservation nor a retained settled block, and for which the chain explicitly answered *account not found* (code 4), is partitioned as awaiting balance rather than as a divergence. The inference requires that explicit answer: an unreachable node verifies nothing and refuses as it always has, and a stored position past 0 keeps the divergence even when the chain says not found, because an account that signed here and now reads as absent has been emptied, not never funded. Awaiting is inferred, never stored — the record is an ordinary one, identical in kind to what `create` writes for account 0, and an older binary that meets it shows today's behavior for it. The first reconciliation that explains the account makes it an ordinary reconciled account, and nothing is written, because there is nothing to flip. If the chain first reports the tag at a position other than zero, the divergence report and its recovery path apply unchanged: the key has signed somewhere this store did not record, which is I4's subject, not a funding question.
+
+What the awaiting account may do is reading, and reading is how it stops being awaiting: the address is derived and displayed, the balance listing shows it counted as zero, and the status diagnostic runs. What it may not do is act — spend planning and signing, re-signing, settling, and the advance/rollback recovery commands all refuse with the same named refusal, "this account is awaiting balance". That refusal is the honest one: the node's code 4 cannot separate never funded from emptied elsewhere, so for an account that never signed in this store the two are indistinguishable through the Mesh API, and both present calmly until the chain speaks. The first appearance of balance resolves the true position. Multi-install duplicate adds are refused within one store by tag identity; across installs, both sides present awaiting until the chain answers — harmless, because acting is refused either way.
 
 ---
 
@@ -1639,7 +1683,7 @@ The Mesh answers code 4, *Account not found*, in three states it does not distin
 
 The wallet never picks a reading. It fails closed:
 
-- `Wallet::open` reconciles every account and refuses **that account** on an unresolved tag, so `send`, `settle` and `resign` naming it exit 3 with a report that names all three readings and prefers none. `balance` reports the accounts that reconciled and lists the ones that did not, with the same report. Every page a started wallet produces carries every diverged account's report, whatever the command was. When *no* account reconciled there is nothing to operate and the wallet exits 2.
+- `Wallet::open` reconciles every account and refuses **that account** on an unresolved tag, so `send`, `settle` and `resign` naming it exit 3 with a report that names all three readings and prefers none. `balance` reports the accounts that reconciled and lists the ones that did not, with the same report. Every page a started wallet produces carries every diverged account's report, whatever the command was. When *no* account reconciled and none is awaiting balance there is nothing to operate and the wallet exits 2.
 - `status` reports the same condition without refusing and exits 0.
 - `restore` refuses and exits 3, and does **not** fall back to position 0.
 - `submit` opens no store and sits behind no gate: an artifact already signed for the account can still reach the socket.
@@ -1648,7 +1692,7 @@ The consequence is a present-tense limit: **an account with a zero balance canno
 
 The ledger has not lost it. The entry survives at the change address and keeps being rehashed, so a tag that is paid reappears at exactly the address the store derived for it — the change key of the spend that emptied it — and `settle` then resolves the reservation normally. What is missing is visibility, not state.
 
-Nothing local recovers it. Querying `/account/balance` at the full 40-byte address does not get around the quorum's zero-discard: the same reconstruction against the same endpoint serves a non-zero balance and answers code 4 for a zero one. **So the recovery is an incoming payment, and where it comes from is the limit that remains.** Another account in the same store can pay it, which is why the refusal is per account and not per store. If the emptied account is the *only* account in the store, the wallet has nothing operable, does not start, and the payment has to come from outside it — another wallet, an exchange, any sender. No change to this program can remove that. `create` and `address` are outside that gate, as are `status`, `reconcile` and `restore` — which is why the fund-me address is obtainable before the account has ever been paid.
+Nothing local recovers it. Querying `/account/balance` at the full 40-byte address does not get around the quorum's zero-discard: the same reconstruction against the same endpoint serves a non-zero balance and answers code 4 for a zero one. **So the recovery is an incoming payment, and where it comes from is the limit that remains.** Another account in the same store can pay it, which is why the refusal is per account and not per store. If the emptied account is the *only* account in the store, the wallet has nothing operable, does not start, and the payment has to come from outside it — another wallet, an exchange, any sender. No change to this program can remove that. `create`, `add` and `address` are outside that gate, as are `status`, `reconcile` and `restore` — which is why the fund-me address is obtainable before the account has ever been paid.
 
 ### The command line
 
@@ -1656,16 +1700,17 @@ Nothing local recovers it. Querying `/account/balance` at the full 40-byte addre
 
 Arguments are parsed by hand. Flags take their value as a separate token — `--flag value`; `--flag=value` is not accepted. `help` as the command, or `-h`/`--help` before it, prints the help and exits 0; after the command any of the three is an unexpected token and a usage error like every other. `--dir` is always required. Any unrecognised `--flag` before the verb, any unrecognised or surplus token in a command's tail, and any flag given twice, global or tail, is a usage error rather than a silently ignored argument.
 
-`--node` is required for exactly the twenty-three commands that ask a node anything. `create` and `address` run without one.
+`--node` is required for exactly the commands that ask a node anything. `create`, `add` and `address` run without one.
 
 A plaintext `--node` that is not on the loopback interface is refused at parse time, exit 1, unless `--allow-plaintext-node` is also given. `https://` is accepted with no flag, and so is `http://` to any address in `127.0.0.0/8`, to `::1`, or to the literal name `localhost`. The name `localhost` resolves through the host's own configuration, so its exemption is weaker than the two literals'; it is exempt because it is the usual spelling of a local node. The refusal names what the link decides: the balance a spend is laid out against, the ledger address reconciliation compares against, the chain tip a block-to-live is judged against, and the key position that says whether a key has signed. A rewritten balance does not move funds, because the node checks `send + change + fee` against the ledger; a rewritten reconciliation report is what `reconcile --advance-to` acts on. The gate is in the command line and not in the transport, which a library caller drives directly. A `--node` URL the program cannot use is validated and refused **before any password prompt and before any store or directory is touched**, for every command alike, including those that never dial and those that open no store.
 
 | verb | argv | node | reads | writes | prints |
 | --- | --- | --- | --- | --- | --- |
 | `create` | `create [--from-phrase]` | no | nothing | the store directory, snapshot and lock | the destination, and the 24-word phrase once on the terminal |
+| `add` | `add [--account <N>]` | no | store records (the highest stored derived account index) | one `add` and its commit, only when the store does not already hold the tag | the account index it derived, the destination on its own indented line, the 40-byte position-0 address as 80 hex, and that the account is awaiting balance: listed by `balance`, refused for acting, made ordinary by the chain's first answer |
 | `address` | `address [<tag> \| --account <N>]` | no | store records; with a tag, derives one address; with `--account N`, derives account N from the master and stores nothing | — | with a tag: the destination on line 1, then the 40-byte ledger address as 80 hex and the position. With none: a count header, then one line per account — destination, position, `derived`/`imported`. With `--account N`: the destination on line 1, the position-0 ledger address, and that the account is not stored and `restore --account N` adds it once funded |
 | `balance` | `balance` | yes | store + chain (one `/call` per account, plus one `/network/status` per account whose open reservation records a non-zero block-to-live) | — | per account: destination, balance right-aligned in a 20-wide column, position, state; reservation figures indented under an outstanding spend |
-| `status` | `status <tag> [--scan-to <M>]` | yes | store + chain | nothing, ever | destination, balance, position, state; plus the ledger address when in sync, or the reservation figures, or a full divergence report |
+| `status` | `status <tag> [--scan-to <M>]` | yes | store + chain | nothing, ever | destination, balance, position, state; plus the ledger address when in sync, or the reservation figures, or the awaiting page -- destination, the position-0 address and the awaiting note, when the fresh answer is "account not found" and the record's shape makes the account a candidate -- or a full divergence report |
 | `send` | `send <tag> <to> <amount> [<to> <amount> …] [--fee N] [--btl N] [--ref TEXT] [--expect-balance N]`, or `send <tag> --destinations <path> [--fee N] [--btl N] [--expect-balance N]` | yes | store + chain | the reservation commit, before signing | the send total and the destination count, then every destination with its amount and its reference when it has one, then source, fee beside the floor it clears, change, block-to-live; then the full artifact hex; then the submission result |
 | `settle` | `settle <tag>` | yes | store + chain | clears the open reservation when the chain shows the change key | settled with old and new position, or not-settled with the reservation's diagnosis, or nothing-pending |
 | `resign` | `resign <tag> <to> <amount> [<to> <amount> …] [--fee N] [--btl N] [--ref TEXT]`, or `resign <tag> --destinations <path> [--fee N] [--btl N]` | yes | store + chain | nothing | the destination count and every destination, the block-to-live, the reproduced artifact, then the submission result |
@@ -1710,8 +1755,8 @@ Where the program is *answering* the question "where do funds go", it prints Bas
 | --- | --- | --- |
 | 0 | Ok | the command did what it says |
 | 1 | Usage | argv did not parse, including a missing `--node` on a command that needs one |
-| 2 | StartupRefused | nothing ran: an unusable `--node`, no terminal, no entropy source, the store would not open, or reconciliation explained **no** account in it, which leaves the wallet nothing to operate. A divergence on its own is not this code: the account is refused with 3 and its siblings run |
-| 3 | Refused | the command was refused — every refusal from the twelve verbs that open no wallet at all (`create`, `address`, `discover`, `status`, `reconcile`, `restore`, `submit`, and the five read-only verbs `transaction`, `recent-transactions`, `block`, `blocks`, `mempool`), and every refusal from a command that did open one: an operation on an account the partition could not explain, a digest mismatch on `resign`, a `resign` whose reservation the chain has already moved past, and a socket write that failed |
+| 2 | StartupRefused | nothing ran: an unusable `--node`, no terminal, no entropy source, the store would not open, or every account in it is unexplained — none reconciled and none is awaiting balance. A divergence on its own is not this code: the account is refused with 3 and its siblings run, and awaiting accounts never reach it |
+| 3 | Refused | the command was refused — every refusal from the verbs that open no wallet at all (`create`, `add`, `address`, `discover`, `status`, `reconcile`, `restore`, `submit`, and the five read-only verbs `transaction`, `recent-transactions`, `block`, `blocks`, `mempool`), and every refusal from a command that did open one: an operation on an account the partition could not explain or that is awaiting balance, a digest mismatch on `resign`, a `resign` whose reservation the chain has already moved past, and a socket write that failed |
 
 The four codes are 0, 1, 2, 3 and no refusal is 0. The report goes to **stdout on code 0 and to stderr on every non-zero code**, routed by the code alone. This matters on one path: when `send` reserves a key, signs, and the socket write then fails, the exit code is 3 and the whole page — the retry artifact included — is on stderr, with stdout empty. A `send` whose write is refused leaves the reservation open and says on the page that the artifact printed is the only copy; a `resign` whose write is refused says the store is unchanged, that whether the bytes reached a node is not knowable there, and that `settle` answers it once the chain has moved.
 
@@ -1734,7 +1779,7 @@ A password shorter than **12 characters** (Unicode scalar values, not bytes) is 
 
 ### The lock
 
-A store directory holds `accounts.mks` (the snapshot, written through a temporary file beside it) and `keystore.lock`, whose semantics are in [The keystore file](#the-keystore-file-format-version-4). A second process attempting to open the same store while another holds it is refused with a message naming the lock.
+A store directory holds `accounts.mks` (the snapshot, written through a temporary file beside it) and `keystore.lock`, whose semantics are in [The keystore file](#the-keystore-file-format-version-5). A second process attempting to open the same store while another holds it is refused with a message naming the lock.
 
 ---
 
@@ -1747,7 +1792,7 @@ The crate holds eight numbered invariants. Each exists because violating it dest
 | I1 | a WOTS+ secret key signs at most once, per keystore | the raw signer is crate-private; two public routes to a signature, one gated by a receipt consumed by value, one with no digest to pass |
 | I2 | the advanced position is durable before a signature is released | a witness token, produced only by a completed four-step commit, required to mint the receipt the signer consumes |
 | I3 | spend-related state advances atomically | one image write per transition, through a sealed four-step typestate |
-| I4 | every account reconciles before that account acts | the wallet's only constructor reconciles every account, refuses every operation on the ones it cannot explain, and refuses outright a store in which none reconciled |
+| I4 | every account reconciles before that account acts | the wallet's only constructor reconciles every account, refuses every operation on the ones it cannot explain or that are still awaiting balance, and refuses outright a store in which none reconciled and none is awaiting balance |
 | I5 | restore derives the position from the chain, never from zero | a target-directed scan that stops on the match, with no fallback outcome |
 | I6 | key material does not leave the process in readable form | zeroizing storage, hand-written redacting `Debug`, an AEAD at rest |
 | I7 | no self-referential transaction struct is ever a Rust value | the transaction is plain Rust with a serializer at the boundary; the C layout is a wire format only |
@@ -1785,7 +1830,7 @@ The account's key position, the store generation, the open reservation and the r
 
 ### I4 — every account reconciles before that account acts
 
-When an account's local key position and the chain disagree, that account does not act. The wallet type has one constructor and it reconciles every account against the chain, partitioning them: the accounts the node confirmed, and the accounts it could not explain. Every operation on an account in the second set is refused by name and carries that account's whole report. A store in which *no* account reconciled offers no action at all and is refused outright, which is what the startup refusal is for. The wallet hands out a read-only view of its store and has no mutable counterpart.
+When an account's local key position and the chain disagree, that account does not act. The wallet type has one constructor and it reconciles every account against the chain, partitioning them in three: the accounts the node confirmed, the accounts it is awaiting balance for (see [The wallet gate](#the-wallet-gate)), and the accounts it could not explain. Every operation that would act on an account in either of the last two sets is refused by name — a diverged account with that account's whole report, an awaiting one with "this account is awaiting balance". A store in which *no* account reconciled *and none is awaiting balance* offers no action at all and is refused outright, which is what the startup refusal is for; awaiting accounts never block startup, because a prepared account is not an unexplained one. The wallet hands out a read-only view of its store and has no mutable counterpart.
 
 **Why the property is per account.** The hazard is key reuse, and a key signs twice or it does not — that is a fact about one key stream, and two accounts share none. Reconciling an account means the node returned exactly the address this store derived at its stored position. That agreement depends on trusting the configured node: public addresses can be repeated in a false response, so a match does not prove the ledger state or an unused key. The local safeguards — a receipt minted only after the advanced index is durable, a signature released only against that receipt, and refusal to roll a position back except through the acknowledged rollback — prevent reuse within this store and do not read another account. They cannot protect against state rolled back outside the store or another live copy of the seed.
 
@@ -1811,7 +1856,7 @@ A restored wallet that assumes position zero re-signs with every key the origina
 
 Secrets are held in one type, a fixed-width byte array wrapped in a zeroizing container, so the bytes are overwritten on drop. It has no `Display`, no `AsRef<[u8]>` and no derived `Debug`; its hand-written `Debug` renders `Secret<N>(<redacted>)`, and reading the bytes is a conspicuously named method so it shows up in review. Comparison is absent by design — a derived comparison over key material is variable-time and short-circuits on the first differing byte — and the crate's comparison of key material goes through a crate-private constant-time equality. The store's corruption errors carry an offset and never a byte.
 
-At rest, the store's record body and body header — which together carry every imported root and the master seed — are sealed as described in [The keystore file](#the-keystore-file-format-version-4). What that transfers is stated rather than implied: a stolen store yields nothing without the password and everything with it, so password strength is inside the threat model, and the wallet refuses a password shorter than 12 characters rather than warning about it.
+At rest, the store's record body and body header — which together carry every imported root and the master seed — are sealed as described in [The keystore file](#the-keystore-file-format-version-5). What that transfers is stated rather than implied: a stolen store yields nothing without the password and everything with it, so password strength is inside the threat model, and the wallet refuses a password shorter than 12 characters rather than warning about it.
 
 **Mechanism.** Four, each covering what the others cannot. A source scan walks every `.rs` file under the crate sources, treats an item as a holder if any field or variant type mentions a secret or zeroizing type *or* mentions a type already found to be a holder — so wrappers are covered transitively — and rejects a derived `Debug` on any of them; it also asserts at least one direct struct holder exists, so it cannot pass over an empty set, and an allow-list row naming no holder is itself a failure. Per type, unit tests pin the exact rendering of each hand-written `Debug`, which is the half no scan can see. A parsed scan of the secret type's own module rejects any derive or any impl of `PartialEq`, `Eq`, `PartialOrd` or `Ord`, matching the item forms that grant comparison rather than searching for the trait names, so the constant-time trait is not caught by it; two compile-fail cases with pinned compiler output hold the same rule at the compiler, and the scan requires both the cases and the run that compiles them. A drop-witness test reads back the memory a secret occupied after it is dropped, at two widths, which is the only way to observe zeroization surviving optimisation. A separate test asserts the sealed image never contains the imported root.
 
@@ -1941,13 +1986,14 @@ A reply that parses but is off the documented shape is reported by field name, n
 
 ### The second account
 
-Accounts enter the store only through `create`, `restore` and `import`, and none of them adds an account past account index 0 before the chain has seen it. The destination of such an account can be printed beforehand without storing it, and the chain can be asked about a range of them without storing anything.
+Accounts enter the store through `create`, `add`, `restore` and `import`. `restore` and `import` add an account only at the key position the chain names, so an account the chain has never seen enters only through `add`, stored at key position 0 and presented as *awaiting balance* until the chain first answers for it (see [The wallet gate](#the-wallet-gate)). The destination of an account can also be printed without storing it, and the chain can be asked about a range of indices without storing anything.
 
 - **`create` derives account 0 and nothing else.** The account index is the literal `0` in the command's body; the store it makes holds that one account. `create` refuses a directory that already holds a store, so it cannot be run again to add another.
+- **`add [--account N]` stores a derived account before it is funded.** It derives account N from the master the store holds — N given, or the highest stored derived account index plus one — and writes it in one commit as an ordinary record at key position 0 with no spend reservation: the same kind of record `create` writes for account 0. It needs no node, so it works offline and air-gapped. It refuses an index whose account the store already holds (the keystore's insert-only behavior, pre-checked so the page names the stored account) and a store that holds no master, since an account must be derivable to be added; `import` is the route for key material made elsewhere. A persistent "next index" counter was considered and rejected: it would need format space for no benefit and would desync with restore-by-index, and skipped indices are harmless because indices are never removed. The page prints the destination, the 40-byte position-0 address, and that the account is awaiting balance.
 - **`restore --account N` asks the chain first.** It resolves the tag, walks key positions to find the one whose address the ledger holds, and only then derives the account and writes it — in one commit, at the found key position. If the node does not resolve the tag it refuses; it never places an account at key position 0 as a fallback, and there is no fallback variant in its failure type.
-- **`import` also asks the chain first.** It stores an SDK account or an extension-exported account only at the position the chain holds, and refuses a tag the node does not resolve. The store's `add` is called only from these three commands.
+- **`import` also asks the chain first.** It stores an SDK account or an extension-exported account only at the position the chain holds, and refuses a tag the node does not resolve. The store's `add` is called only from these four commands.
 - **`discover [--to N]` asks the chain about a range of them, and stores nothing.** It derives the tags of accounts `0..=N` from the master the store holds, resolves each against the node at one `/call` per index, and prints what the node said for every index together with the extent it searched. `N` defaults to 64 and runs 1 to 1,024, because each index is one call. Zero and a value above the ceiling are refused with different messages. A store holding no master is refused before any call. **It never reports an account as absent:** code 4 cannot distinguish its states, so the page says *the node did not resolve these indices* and tells the operator to check the node and the seed. Accounts the store already holds are shown and marked, including one the node does not resolve. A sweep that resolves nothing is exit 0; a node that cannot be reached is exit 3, and the page then reports no extent for the indices it never asked about, so a partial sweep is never presented as a whole one.
-- **`address --account N` derives without storing.** From the master the store holds, it computes account N's tag and position-0 address and prints them exactly as `address <tag>` does, says the account is not stored, and writes nothing, reserves nothing and asks no node. A store holding no master (imported accounts only) is refused, and so is an account the store already holds, which `address <tag>` answers for. The route to a second account's destination goes around `Wallet::open`'s refusal on a never-funded account, not through it — the account is funded first and `restore --account N` then adds it at the position the chain holds, 0 for a first credit.
+- **`address --account N` derives without storing.** From the master the store holds, it computes account N's tag and position-0 address and prints them exactly as `address <tag>` does, says the account is not stored, and writes nothing, reserves nothing and asks no node. A store holding no master (imported accounts only) is refused, and so is an account the store already holds, which `address <tag>` answers for. `add` is the route that stores such an account at key position 0 before it is funded; where the account's history is already on the chain — spent from another install of the same seed — `restore --account N` adds it at the position the chain holds instead, which is the position that keeps every key single-use.
 
 ### Key access is chosen per account
 

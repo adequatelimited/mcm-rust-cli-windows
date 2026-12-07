@@ -183,6 +183,7 @@ The chain already saw the spend. `settle` only updates **your local store**: cle
 | Command | Needs `--node`? | Role |
 | --- | --- | --- |
 | `create [--from-phrase]` | No | Create store + account 0 |
+| `add [--account N]` | No | Store account N **before** it is funded: listed as *awaiting balance*, made ordinary by the chain's first answer. Without `--account N`, N is the highest stored index + 1 |
 | `address [<tag> \| --account <N>]` | No | Print receive destination(s); `--account N` derives an account the store does not hold, without storing it |
 | `balance` | Yes | Balances after reconciliation |
 | `send <tag> <to> <amount> [<to> <amount> …]` or `send <tag> --destinations <path>` | Yes | Reserve, sign, print artifact, submit. 1–256 destinations; `<amount>` may be `all` |
@@ -205,6 +206,8 @@ The chain already saw the spend. `settle` only updates **your local store**: cle
 ```sh
 cargo run --features mesh-https --bin tawara -- --dir <DIR> create
 cargo run --features mesh-https --bin tawara -- --dir <DIR> create --from-phrase
+cargo run --features mesh-https --bin tawara -- --dir <DIR> add
+cargo run --features mesh-https --bin tawara -- --dir <DIR> add --account N
 cargo run --features mesh-https --bin tawara -- --dir <DIR> address
 cargo run --features mesh-https --bin tawara -- --dir <DIR> address <tag>
 cargo run --features mesh-https --bin tawara -- --dir <DIR> address --account N
@@ -238,11 +241,14 @@ cargo run --features mesh-https --bin tawara -- --dir <DIR> --node https://api.m
 **`create`**  
 Creates `<DIR>` and account 0. Generates a 24-word phrase and shows it **once** on the terminal (write it down before confirming). Confirmation asks for words at positions **1, 12, and 24** (fixed positions). Wrong confirmation leaves **nothing** on disk. `--from-phrase` reads an existing phrase instead of generating one.
 
+**`add`**  
+Stores account N **before it is funded** — an ordinary record at key position 0, identical to what `create` writes for account 0, so there is no format change and no migration. It needs **no node** and works offline and air-gapped. The page prints the account's **destination** (give it to whoever is paying), its 40-byte address, and that the account is **awaiting balance**: `balance` lists it counted as zero, and every acting command refuses it with *"this account is awaiting balance"* until the chain first shows it. Funding it is the whole of the activation — send anything to the destination and the next reconciliation that shows the account makes it an ordinary one; nothing needs to be flipped. If the chain first shows the tag somewhere other than position 0 — the seed was used by another install — the ordinary divergence report and its recovery path apply. Without `--account N`, N is the highest stored account index plus one; an index whose account is already in the store is refused.
+
 **`address`**  
-Works before the account is funded. Copy and share the **Base58** destination (not the 80-hex ledger address). `--account N` prints the destination of an account the store does not yet hold, derived from its seed and not stored: fund it, then `restore --account N` adds it.
+Works before the account is funded. Copy and share the **Base58** destination (not the 80-hex ledger address). `--account N` prints the destination of an account the store does not yet hold, derived from its seed and not stored: fund it, then `add --account N` stores it right away, or `restore --account N` adds it once the chain holds it (the position the chain names, which keeps every key single-use).
 
 **`balance`**  
-Reports every account that reconciled, and prints the full report of every account that did not. It opens as long as **one** account reconciles; a store whose accounts are all unfunded or all at zero balance has nothing to operate and exits with a startup refusal (see below).
+Reports every account that reconciled, prints the full report of every account it could not explain, and lists every account that is **awaiting balance** counted as zero. It opens as long as one account reconciled or any account is awaiting; only a store where every account is unexplained exits with a startup refusal (see below).
 
 **`send`**  
 Takes **1 to 256 destinations**: positional `<to> <amount>` pairs, or `--destinations <path>` — a file whose non-empty lines are `<to> <amount> [<ref>]`, `#` starting a comment. The two forms are exclusive, and two destinations sharing a tag are refused as a typo. `--fee` is a total defaulting to `500 × N`. Prints a large hex **artifact**. Keep it until the spend settles. If the process dies after signing, `submit` pushes that printout as it is, and `resign` with identical arguments rebuilds and submits it. `--ref TEXT` sets the reference of a **single** destination (a memo some payees require) — with several, put a reference in the file's third column instead: up to 16 characters of uppercase letters and digits in groups separated by single dashes, **each group all one kind and neighbouring groups of different kinds** — so `AB-00-EF` and `123-CDE-789` are accepted and `AB-CD-EF` is not — checked against the node's rule before anything is asked or signed.
@@ -260,7 +266,7 @@ Must match the pending spend **exactly** (every destination, every amount, fee, 
 Read-only. They **open no store and ask no password**, so they work with no wallet on this machine at all; `--dir` is still required and is not touched. `--count` runs 1–100 and defaults to 5 — outside that window the Mesh quietly answers with its own default of ten rows, so a count it would ignore is refused here instead. `recent-transactions --from M` skips the M newest rows to read further back; a page with more after it names the `--from` that reads them, and since new rows arrive at the newest end, a later page can repeat a row that landed in between but never skips one. `block 0` is refused too: the Mesh serves index 0 as the *current* block, not as genesis. Each page names the endpoint it read, because `/block` and `/search/transactions` render the same transaction differently and neither is wrong (see below).
 
 **`status`**  
-First tool when something looks wrong. It **reports** divergence instead of refusing the account.
+First tool when something looks wrong. It **reports** divergence instead of refusing the account. For an account stored before it is funded, the fresh "account not found" answer is rendered as the calm awaiting page — destination, position-0 address, the awaiting note — not as a divergence report.
 
 **`reconcile`**  
 Only after you have read a divergence report and understand it. `--advance-to N` is checked against the chain; it is not blindly trusted. `--rollback-to N` moves an account back to the index the chain shows behind this store, after you answer `yes` to its warning: the key at that index has signed before and signs again on the next spend, so wait first if the network may still settle.
@@ -298,8 +304,8 @@ Reconciliation is **per account**. An account whose state the wallet cannot expl
 
 Two different outcomes, and the exit code tells you which:
 
-- **Exit 3**, a page that begins with **REFUSED** — the wallet started, and the account you named is one it cannot explain. Everything else in the store still works.
-- **Exit 2**, a page that begins with **WALLET WILL NOT START** — *no* account reconciled, so there is nothing to operate. A store holding one account is in this state whenever that account is.
+- **Exit 3**, a page that begins with **REFUSED** — the wallet started, and the account you named is one it cannot explain, or one still awaiting balance. Everything else in the store still works.
+- **Exit 2**, a page that begins with **WALLET WILL NOT START** — *no* account reconciled and none is awaiting balance, so there is nothing to operate. A store holding one account is in this state whenever that account is unexplained; awaiting accounts never bring it on.
 
 ### “Account not found” from the Mesh
 
@@ -318,7 +324,7 @@ The ledger has not lost the account. It keeps a zero-balance entry and keeps reh
 1. Run `status <tag>` (reports without refusing).
 2. If you emptied the account on purpose: send a **small** amount to it. **If you have another account in this store with funds, send it from there** — that account is not refused, and this is the whole reason the refusal is per account. Then `settle` if a reservation is still open.
 3. If the emptied account is the **only** account in this store, the wallet will not start at all and the payment has to come from somewhere else — another wallet, an exchange, anyone. Nothing local can fix it: the Mesh will not show a zero-balance entry, and querying the full 40-byte address instead of the tag does not get around it either.
-4. If the account was never funded: fund it, or do not expect its commands to work yet. `create` and `address` still work without a node.
+4. If the account was never funded: fund it, or store it with `add --account N` and let it wait as *awaiting balance* — listed by `balance`, refused for acting, made ordinary by the chain's first answer. `create`, `add` and `address` still work without a node.
 5. Retry once if you suspect a transient Mesh failure.
 6. **Do not** delete the store to force progress.
 
@@ -334,8 +340,8 @@ If `status` reports a real index mismatch (not merely unresolved tag), read the 
 | --- | --- |
 | `0` | Success |
 | `1` | Usage / argv error (including missing `--node` when required) |
-| `2` | Startup refused — nothing ran: bad node URL, no TTY, no entropy source, the store would not open, or **no** account reconciled |
-| `3` | The command was refused — every refusal from the twelve verbs that open no wallet at all (`create`, `address`, `discover`, `status`, `reconcile`, `restore`, `submit`, `transaction`, `recent-transactions`, `block`, `blocks`, `mempool`), and every refusal from a command that did open one: an account the wallet could not explain, a digest mismatch on `resign`, a `resign` whose reservation the chain has already moved past, and a socket write that failed |
+| `2` | Startup refused — nothing ran: bad node URL, no TTY, no entropy source, the store would not open, or **every** account in it is unexplained (awaiting accounts never block startup) |
+| `3` | The command was refused — every refusal from the verbs that open no wallet at all (`create`, `add`, `address`, `discover`, `status`, `reconcile`, `restore`, `submit`, `transaction`, `recent-transactions`, `block`, `blocks`, `mempool`), and every refusal from a command that did open one: an account the wallet could not explain or that is awaiting balance, a digest mismatch on `resign`, a `resign` whose reservation the chain has already moved past, and a socket write that failed |
 
 Success reports go to **stdout**. Non-zero reports go to **stderr**. That matters if `send` signs and then the socket write fails: the artifact may be on stderr with exit `3`.
 
@@ -346,7 +352,7 @@ Success reports go to **stdout**. Non-zero reports go to **stderr**. That matter
 Known limits of this binary:
 
 - **No default `--dir` / `--node`** — you must pass them.
-- **Accounts past 0 enter the store only once funded** — `create` makes account 0; `address --account N` prints account N's destination without storing it; fund that destination, then `restore --account N` adds the account. An unfunded account cannot be stored, because the Mesh cannot tell never-funded from emptied. `discover` will tell you which indices the node *does* resolve, without storing anything — but it cannot tell you that an index has no account, for the same reason.
+- **An awaiting account cannot act, only receive** — `add` stores a receive account before it is funded and `balance` lists it as *awaiting balance*, but every acting command refuses it with *"this account is awaiting balance"* until the chain first shows it. The reason is the same one that used to forbid storing such an account at all: the Mesh's *account not found* cannot tell never-funded from emptied-elsewhere, so for an account that never signed in this store, "awaiting balance" and "emptied by another install of the same seed" look alike. Both present calmly, and the first appearance of balance resolves the true position. Sending funds to the displayed destination is the whole of the activation.
 - **History comes from the Mesh's indexer, and not every deployment runs one** — `transaction` and `recent-transactions` read `/search/transactions`, which a node serves only if it was configured to index. Where it was not, the node does not serve the endpoint at all and answers HTTP 404; where it was and its indexer's database is not connected, it answers code 2, its internal error. Those two verbs report either rather than an empty list, and say which; `block` and `blocks` do not depend on it. History is also rendered *gross* there — a spend's source shows its whole balance leaving and the change coming back as a separate credit — while `block` shows the same spend *net*. Both are correct; each page says which it is showing.
 - **An emptied account needs an incoming payment to come back** — the Mesh will not show a tag it holds at zero balance, so that account is refused until someone pays it. Another account in the same store can, which is why only that account is refused. If it is the **only** account in the store, the wallet does not start and the payment has to come from outside. Nothing local fixes it: querying the full 40-byte address instead of the tag does not get around the quorum's zero-discard.
 - **Dead reservation** — if the balance changes after signing, the node supplied a false balance, or `--btl` expires, the signed bytes may never be accepted and funds can be permanently locked. `--expect-balance` refuses a false balance before signing, when you read the figure from another source. Clearing the reservation, restoring an old snapshot, or signing a replacement would risk reusing a one-time key. The wallet retains the reservation and explains its state; it has no safe local repair for this protocol limit.
