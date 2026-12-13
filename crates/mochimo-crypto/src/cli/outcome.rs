@@ -261,10 +261,13 @@ pub enum Outcome {
     // ---- the store, written ---------------------------------------------
     /// `add` stored an account as new, before it is funded, with its
     /// awaiting-balance mark. `upgraded` is the version the mark raised the
-    /// store to, when it was the store's first wallet metadata.
+    /// store to, when it was the store's first wallet metadata, and
+    /// `defaulted` says the index was the default (the highest stored one
+    /// plus one) rather than named.
     Added {
         added: super::add::Added,
         upgraded: Upgraded,
+        defaulted: bool,
     },
     /// `restore` found the index on the chain.
     Restored {

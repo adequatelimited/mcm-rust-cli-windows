@@ -731,6 +731,7 @@ fn cmd_add<M: Medium>(mut store: Keystore<M>, master: Option<&Secret<SEED_LEN>>,
         Ok(add::Stored::Added(added)) => Outcome::Added {
             added,
             upgraded: upgraded(&store),
+            defaulted: account.is_none(),
         },
         Ok(add::Stored::AlreadyStored {
             account,

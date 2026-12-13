@@ -1750,6 +1750,46 @@ fn recovery_commands_refuse_an_awaiting_account_by_name() {
     }
 }
 
+/// `add` warns, naming the index, whenever it stores one past the range
+/// `discover` searches by default: how far `discover` reaches it, that past
+/// 1024 only `restore --account N` does, and, for a default index, that
+/// every later default follows it. An index within the range gets no
+/// warning, and the default after `u32::MAX` is refused naming the successor
+/// that does not exist.
+#[test]
+fn add_warns_for_an_index_past_the_range_discover_searches() {
+    let none = || MeshClient::new(Chain::new(&[]));
+    let (dir, ks) = store("cli-add-range");
+    let open = |label: &str| reopen(label, dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, none(), &Command::Add { account: Some(64) });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert!(!r.text.contains("RECORD THIS INDEX"), "an index within the range was warned about:\n{}", r.text);
+
+    let r = cli::run(open("cli add range 65"), none(), &Command::Add { account: Some(65) });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "RECORD THIS INDEX: account 65 lies past index 64", "a named index past the range");
+    assert_says(&r, "only `discover --to 65` reaches it", "how far discover reaches");
+    assert!(!r.text.contains("highest stored index plus one"), "a named index was called the default:\n{}", r.text);
+
+    let r = cli::run(open("cli add range default"), none(), &Command::Add { account: None });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "added account 66", "the default follows the highest stored index");
+    assert_says(&r, "RECORD THIS INDEX: account 66", "a default index past the range");
+    assert_says(&r, "It was chosen as the highest stored index plus one", "the default's chaining");
+
+    let r = cli::run(open("cli add range 5000"), none(), &Command::Add { account: Some(5000) });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "no `discover` reaches it", "an index past discover's ceiling");
+    assert_says(&r, "restore --account 5000", "the only route back");
+
+    let r = cli::run(open("cli add range max"), none(), &Command::Add { account: Some(u32::MAX) });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    let r = cli::run(open("cli add range past max"), none(), &Command::Add { account: None });
+    assert_eq!(r.code, Code::Refused, "{}", r.text);
+    assert_says(&r, "4294967296 is outside 0..=4294967295", "the successor that does not exist");
+    assert_says(&r, "name an index with --account", "the way on");
+}
+
 /// `add` reads the store and writes it once; no node is asked.
 #[test]
 fn add_asks_no_node() {

@@ -34,6 +34,18 @@
 //! and would desync with restore-by-index. Skipped indices are harmless,
 //! because indices are never removed.
 //!
+//! An index past the range `discover` searches by default
+//! (`args::DISCOVER_DEFAULT_TO`) is one a recovery from the phrase finds
+//! only by naming it, so the page warns whenever `add` stores one, named or
+//! default, and says how far `discover` can reach and that past
+//! `args::DISCOVER_MAX_TO` only `restore --account N` does. A default index
+//! is the highest stored one plus one, so once an index has gone past the
+//! range every later default follows it; the warning says that too, and
+//! naming an index ends it. Nothing is refused for it: the index may be
+//! deliberate. A store whose highest index is `u32::MAX` has no default, and
+//! `add` without `--account N` is refused, naming the successor that does
+//! not exist.
+//!
 //! # What it refuses
 //!
 //! An account the store already holds, by tag — the keystore's insert-only
@@ -117,15 +129,16 @@ pub fn add_derived<M: Medium>(
 /// # Errors
 ///
 /// [`Error::Range`] when the highest stored index is `u32::MAX`, which has
-/// no successor.
+/// no successor: the range error names the successor, one past the last
+/// index there is, so an index must be named.
 pub fn next_account_index<M: Medium>(store: &Keystore<M>) -> Result<u32> {
     match store.highest_account_index()? {
         None => Ok(0),
         Some(h) => h.checked_add(1).ok_or(Error::Range {
-            what: "account index",
+            what: "the next account index, one past the highest stored; name an index with --account",
             min: 0,
             max: u64::from(u32::MAX),
-            got: u64::from(u32::MAX),
+            got: u64::from(u32::MAX) + 1,
         }),
     }
 }

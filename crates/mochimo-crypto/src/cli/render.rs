@@ -56,6 +56,35 @@ fn added_upgrade(upgraded: Upgraded) -> String {
     }
 }
 
+/// The warning `add` prints for an index past the range `discover` searches
+/// by default, which a recovery from the phrase finds only by naming it;
+/// empty for an index within it. A default index follows the highest stored
+/// one, so the warning says so when the index was the default.
+fn past_discover(account: u32, defaulted: bool) -> String {
+    use super::args::{DISCOVER_DEFAULT_TO, DISCOVER_MAX_TO};
+    if account <= DISCOVER_DEFAULT_TO {
+        return String::new();
+    }
+    let reach = match account <= DISCOVER_MAX_TO {
+        true => format!("only `discover --to {account}` reaches it"),
+        false => format!(
+            "no `discover` reaches it -- `--to` stops at {DISCOVER_MAX_TO} -- and only `restore \
+             --account {account}`, naming it, finds it"
+        ),
+    };
+    let followed = match defaulted {
+        false => String::new(),
+        true => " It was chosen as the highest stored index plus one, so every later `add` \
+                  without --account follows it past the range as well, until an index is named."
+            .to_string(),
+    };
+    format!(
+        "\n\nRECORD THIS INDEX: account {account} lies past index {DISCOVER_DEFAULT_TO}, the last one \
+         `discover` searches unless told otherwise, so in a recovery from the phrase {reach}. \
+         Keep {account} with the phrase.{followed}"
+    )
+}
+
 /// What a page says when the command cleared the awaiting-balance mark of
 /// the account it is about, because the chain showed it.
 const MARK_CLEARED: &str = "the chain has shown this account, which `add` stored as new on this \
@@ -253,7 +282,11 @@ fn outcome(outcome: &Outcome) -> Report {
             )),
         },
 
-        Outcome::Added { added, upgraded } => {
+        Outcome::Added {
+            added,
+            upgraded,
+            defaulted,
+        } => {
             let dest = match destination(&added.tag) {
                 Ok(d) => d,
                 Err(e) => return cannot_render(&added.tag, &e),
@@ -273,8 +306,9 @@ fn outcome(outcome: &Outcome) -> Report {
                  One that may have been used or funded -- from this seed on another install, or \
                  from an older copy of this store -- goes into the store through `restore \
                  --account {account}`, which asks the chain where its key stands; this store \
-                 cannot tell the two apart.{}",
+                 cannot tell the two apart.{}{}",
                 hex_bytes(&added.address),
+                past_discover(added.account, *defaulted),
                 added_upgrade(*upgraded),
                 account = added.account
             ))
