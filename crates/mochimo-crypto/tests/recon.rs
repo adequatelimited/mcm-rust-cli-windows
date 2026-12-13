@@ -1217,6 +1217,67 @@ fn an_unreachable_node_keeps_the_refusal_at_position_zero() {
     assert_eq!(marked_on_disk(&dir, "offline"), (vec![TAG], 5), "an unreachable node cleared the mark");
 }
 
+/// Only an account still at key position 0 can be awaiting balance: a
+/// marked account the store holds past position 0, answered *account not
+/// found*, is the divergence with its report, as an unmarked one is. The
+/// open refuses a store of that account alone, and beside a sibling the
+/// chain shows it opens with nothing awaiting. The answer is no sighting,
+/// so the mark stays.
+///
+/// The library writes that state only for a caller that moves a marked
+/// account's index on the store directly, as `Keystore::persist_advance_to`
+/// does; every wallet path refuses an awaiting account first.
+#[test]
+fn a_marked_account_past_position_zero_is_never_awaiting() {
+    let m = master();
+    let (dir, mut ks) = marked_store("recon-marked-past-zero");
+    let _receipt = ks.persist_advance_to(&TAG, pos(3)).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(marked_tags(&ks), vec![TAG], "premise: the advanced account is still marked");
+    let refusal = Wallet::open(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])), Some(&m))
+        .expect_err("a marked account past position 0 answered not found must refuse");
+    assert_eq!((refusal.diverged.len(), refusal.accounts), (1, 1), "{refusal}");
+    assert!(
+        matches!(refusal.diverged[0], Divergence::TagUnresolved { local, .. } if local == pos(3)),
+        "{:?}",
+        refusal.diverged[0]
+    );
+    assert_eq!(marked_on_disk(&dir, "past zero"), (vec![TAG], 5), "an answer of not found cleared the mark");
+
+    let (_dir, mut ks, tag1) = awaiting_pair("recon-marked-past-zero-pair");
+    let _receipt = ks.persist_advance_to(&TAG, pos(3)).unwrap_or_else(|e| panic!("{e}"));
+    let w = Wallet::open(
+        ks,
+        MeshClient::new(Chain::new(&[(TAG, ChainState::Absent), (tag1, ChainState::At(addr::from_implicit(&tag1), 9))])),
+        Some(&m),
+    )
+    .unwrap_or_else(|e| panic!("{e}"));
+    assert!(w.awaiting_balance().is_empty(), "a marked account past position 0 was held as awaiting");
+    assert!(!w.is_awaiting_balance(&TAG));
+    assert!(matches!(w.divergence_for(&TAG), Some(Divergence::TagUnresolved { .. })), "{:?}", w.divergence_for(&TAG));
+    assert_eq!(marked_tags(w.store()), vec![TAG], "the sibling's sighting cleared the other account's mark");
+}
+
+/// A marked account the chain shows with a reservation it explains at
+/// neither key has been shown by the chain: the open refuses with the
+/// unexplained reservation's report and clears the mark before it returns.
+///
+/// A marked account holds a reservation only when a caller reserves its key
+/// on the store directly (`Keystore::persist_advance`): every wallet path
+/// refuses an awaiting account first.
+#[test]
+fn a_marked_account_with_an_unexplained_reservation_has_its_mark_cleared() {
+    let m = master();
+    let (dir, mut ks) = marked_store("recon-marked-unexplained");
+    let _receipt = ks
+        .persist_advance(&TAG, &[0xD1; 32], Figures { reserved_balance: 5, blk_to_live: 0 })
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(marked_tags(&ks), vec![TAG], "premise: the reserved account is still marked");
+    let refusal = Wallet::open(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(5), 5))])), Some(&m))
+        .expect_err("a reservation the chain explains at neither key must refuse");
+    assert!(matches!(refusal.diverged[0], Divergence::ReservationUnexplained { .. }), "{:?}", refusal.diverged[0]);
+    assert_eq!(marked_on_disk(&dir, "unexplained"), (Vec::new(), 4), "the open did not clear the mark of an account the chain shows");
+}
+
 /// What arms one interruption on an instrumented store's medium.
 type Arm = Box<dyn Fn(&mut mochimo_crypto::keystore::Instrumented<Disk>)>;
 

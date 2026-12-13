@@ -1333,6 +1333,12 @@ pub fn restore_sdk_account_index_with<T: Transport>(
 /// whose address cannot be derived: nothing that cannot be established is
 /// calmed down about.
 ///
+/// For a record this library writes, position 0 implies the other two
+/// shape conditions: a reservation moves the stored position past the key it
+/// reserves, a settle is retained only after one, and a move back to
+/// position 0 refuses an open reservation and clears a retained settle. They
+/// are checked as defence in depth, for a record another writer made.
+///
 /// The wallet's constructor, `status` and the acknowledged recovery path all
 /// call this, so the awaiting-balance partition is inferred from one
 /// predicate wherever it is inferred at all.

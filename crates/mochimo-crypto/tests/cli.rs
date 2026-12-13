@@ -1961,6 +1961,109 @@ fn status_clears_the_mark_the_first_time_the_chain_shows_the_account() {
     assert!(!r.text.contains("format version"), "a second sighting reported a version it did not write:\n{}", r.text);
 }
 
+/// `status` on an account `add` stored, from a node that gives no answer or
+/// in a store with no master to derive the account from: the page is the
+/// comparison that could not run, never the awaiting page, and the mark
+/// stays, since the chain has shown nothing.
+#[test]
+fn status_reads_no_answer_as_neither_awaiting_nor_a_sighting() {
+    let status = Command::Status { tag: TAG, scan_to: None };
+    let (dir, ks) = marked_store("cli-status-marked-unreachable");
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::Unreachable)])), &status);
+    assert_ne!(r.code, Code::Ok, "status with no answer from the node exited 0:\n{}", r.text);
+    assert!(!r.text.contains("AWAITING"), "no answer from the node was read as awaiting balance:\n{}", r.text);
+    assert!(!r.text.contains("mark was cleared"), "no answer from the node was read as a sighting:\n{}", r.text);
+    assert_eq!(marked_on_disk(&dir), (vec![TAG], 5), "no answer from the node cleared the mark");
+
+    // No master: the derived account cannot be compared at all.
+    let dir = ScratchDir::new("cli-status-marked-nomaster");
+    let mut ks = Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}"));
+    let _added = mochimo_crypto::cli::add::add_account(&mut ks, 0, &master()).unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 9))])), &status);
+    assert_eq!(r.code, Code::Refused, "{}", r.text);
+    assert_says(&r, "no master seed was supplied", "status on a marked account with no master");
+    assert!(!r.text.contains("AWAITING"), "a comparison that did not run was read as awaiting balance:\n{}", r.text);
+    assert_eq!(marked_on_disk(&dir), (vec![TAG], 5), "a comparison that did not run cleared the mark");
+}
+
+/// `status` on an account `add` stored that the chain shows at another key
+/// position -- the seed was used on another install -- gives the DIVERGED
+/// page, and the answer is a sighting all the same: the mark is cleared
+/// before the page is made, and the page says so. A later *account not
+/// found* for it is the DIVERGED page again, never the awaiting one.
+#[test]
+fn status_clears_the_mark_of_an_account_the_chain_shows_at_another_position() {
+    let (dir, ks) = marked_store("cli-status-clears-diverged");
+    let status = Command::Status { tag: TAG, scan_to: None };
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(2), 5))])), &status);
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "state    DIVERGED", "the account the chain shows two keys on");
+    assert_says(&r, "its awaiting-balance mark was cleared", "the page names the write");
+    assert!(!r.text.contains("AWAITING"), "an account the chain shows was called awaiting:\n{}", r.text);
+    assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "status did not clear the mark of an account the chain shows");
+
+    let ks = reopen("status diverged then absent", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])), &status);
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "state    DIVERGED", "a shown account answered not found");
+    assert!(!r.text.contains("AWAITING"), "a shown account was called awaiting:\n{}", r.text);
+}
+
+/// The command line's side of the position-0 condition: a marked account
+/// the store holds past key position 0, answered *account not found*, gets
+/// the DIVERGED page from `status` and the divergence report from
+/// `reconcile`, never the awaiting page or refusal, and keeps its mark.
+#[test]
+fn status_and_reconcile_call_a_marked_account_past_position_zero_diverged() {
+    let absent = || MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)]));
+    let (dir, mut ks) = marked_store("cli-marked-past-zero");
+    let _receipt = ks.persist_advance_to(&TAG, chain::pos(3)).unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, absent(), &Command::Status { tag: TAG, scan_to: None });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "state    DIVERGED", "status on a marked account past position 0");
+    assert_says(&r, "the node did not resolve this tag", "status's report");
+    assert!(!r.text.contains("AWAITING"), "a marked account past position 0 was called awaiting:\n{}", r.text);
+
+    let ks = reopen("marked past zero reconcile", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, absent(), &Command::Reconcile { tag: TAG, advance_to: 4 });
+    assert_eq!(r.code, Code::Refused, "{}", r.text);
+    assert_says(&r, "the node did not resolve this tag", "reconcile's report");
+    assert!(!r.text.contains("awaiting balance"), "reconcile called a marked account past position 0 awaiting:\n{}", r.text);
+    assert_eq!(marked_on_disk(&dir), (vec![TAG], 5), "an answer of not found cleared the mark");
+    assert_eq!(stored_index(&dir), 3);
+}
+
+/// `reconcile` clears the mark of every marked account the chain shows --
+/// one in sync as well as the one it moves -- in one commit, and `cleared`
+/// names both.
+#[test]
+fn reconcile_clears_the_mark_of_an_account_in_sync_beside_the_one_it_moves() {
+    use mochimo_crypto::cli::reconcile;
+    let m = master();
+    let tag1 = mochimo_crypto::derive::derive_account_tag(&m, 1);
+    let (dir, mut ks) = marked_store("cli-reconcile-clears-in-sync");
+    let _added = mochimo_crypto::cli::add::add_account(&mut ks, 1, &m).unwrap_or_else(|e| panic!("{e}"));
+    let generation = ks.generation().unwrap_or_else(|e| panic!("{e}"));
+    // TAG was used on another install, two keys on; account 1 has been
+    // funded and is in sync at position 0.
+    let paid = mochimo_crypto::addr::from_implicit(&tag1);
+    let chain = Chain::new(&[(TAG, ChainState::At(addr_at(2), 5)), (tag1, ChainState::At(paid, 3))]);
+    let reviewed = reconcile::advance_acknowledged(&mut ks, &MeshClient::new(chain), &TAG, Some(&m), 2)
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(reviewed.outcome, reconcile::Outcome::Advanced { index: 2 }, "the review did not advance");
+    let mut both = vec![TAG, tag1];
+    both.sort_unstable();
+    assert_eq!(reviewed.cleared, both, "the review did not clear the mark of both accounts the chain showed");
+    assert_eq!(
+        ks.generation().unwrap_or_else(|e| panic!("{e}")),
+        generation + 2,
+        "the review did not make two commits, the advance and one clearing both marks"
+    );
+    drop(ks);
+    assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "a mark the review cleared is still on disk");
+    assert_eq!(stored_index(&dir), 2);
+}
+
 /// `reconcile` reconciles the whole store, so it clears the mark of every
 /// marked account the chain shows, in one commit before its decision, and
 /// says so; an account still awaiting is not reported as diverged.
@@ -7857,6 +7960,10 @@ fn a_reconcile_cancelled_at_any_point_clears_no_mark() {
 /// A restore that finds the account already held, `add` having stored it,
 /// clears its mark once the chain has shown it -- and a restore cancelled at
 /// any point, the check before that commit included, clears nothing.
+///
+/// The chain holds the account at position 0. An uncancelled run checks
+/// three times: before the node is asked, at the one position its scan
+/// walks, and before the clearing commit.
 #[test]
 fn a_restore_of_a_held_marked_account_cancelled_at_any_point_clears_no_mark() {
     use mochimo_crypto::cli::restore;
@@ -7873,6 +7980,7 @@ fn a_restore_of_a_held_marked_account_cancelled_at_any_point_clears_no_mark() {
     drop(ks);
     assert_eq!(marked_on_disk(&dir), (Vec::new(), 4));
     let askings = measure.asked.get();
+    assert_eq!(askings, 3, "the restore asked its cancel {askings} time(s), not 3");
 
     for (at, stop) in (0..askings).flat_map(|at| [(at, StopAt::new(at)), (at, StopAt::once(at))]) {
         let (dir, mut ks) = marked_store("cli-restore-cancel-marked");
