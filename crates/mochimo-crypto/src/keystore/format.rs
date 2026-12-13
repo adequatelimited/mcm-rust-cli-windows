@@ -34,7 +34,7 @@
 //!       (every field after wots_index is zero when pending == 0; the two
 //!        u64 are zero when figures == 0; spent_index + 1 == wots_index
 //!        when pending != 0)
-//!   wallet-meta section, version 5 only, present exactly when the wallet
+//!   wallet-meta section, version 5 only, written exactly when the wallet
 //!   metadata holds a name (at most [`MAX_META_SECTION`] bytes). An image
 //!   with no section is sealed as version 4, and its body is a version-4
 //!   body byte for byte:
@@ -109,12 +109,19 @@
 //! # Canonical encoding
 //!
 //! Fixed widths make the image length a closed formula of `count`, so the
-//! parser bounds every read before it happens and never indexes. Zero
-//! padding, zero absent fields and tag order are enforced, so one state has
-//! exactly one image, with one exception that only an earlier build wrote:
-//! a version-5 image with no section, read as the metadata-free state it
-//! holds, whose next commit replaces it with that state's version-4 image.
-//! Entropy (the salt and the nonce seed) enters only as
+//! parser bounds every read before it happens and never indexes. The
+//! encoder writes one image per state: zero padding, zero absent fields,
+//! records in tag order, one metadata entry per name in name order, and the
+//! version word its section calls for. The parser enforces every one of
+//! those rules on the records, and refuses a section under any word but
+//! version 5. Within version 5 it reads what only another writer produces
+//! rather than strand the store: no section at all, which the first
+//! version-5 builds wrote, and a section that declares no entry, both read
+//! as the metadata-free state; entries out of name order; and a name given
+//! twice, the last entry read winning. So one
+//! state can be read from more than one image, and the next commit replaces
+//! any of them with the state's own image, which for the metadata-free
+//! state is version 4. Entropy (the salt and the nonce seed) enters only as
 //! parameters, so the image is deterministic for fixed entropy and tests can
 //! pin its bytes.
 //!
@@ -928,7 +935,8 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
     crypt::open(key, &f.header.nonce, &aad, &mut body, f.tag)?;
 
     // The bytes are authenticated from here on. The checks below catch
-    // writer bugs and keep one image per state.
+    // writer bugs and keep the records to one image per state; the
+    // wallet-meta section's tolerances are `parse_meta_section`'s.
     let mut c = Cursor {
         rest: &body,
         offset: 0,
@@ -1197,10 +1205,12 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
 /// that many `name_len u8 | name | value_len u16 | value` entries.
 ///
 /// Tolerance is the rule for the bytes on disk -- a hand-written section
-/// must not strand the store: entries need not be sorted, and a name
-/// appearing twice resolves last-wins. None of it survives the parse: the
-/// in-memory map is sorted with one entry per name, it is the truth, and
-/// the canonical rewrite emits what it holds. The name rule is not
+/// must not strand the store: entries need not be sorted, a name appearing
+/// twice resolves last-wins, and a section declaring no entry reads as no
+/// metadata. None of it survives the parse: the in-memory map is sorted
+/// with one entry per name, it is the truth, and the canonical rewrite
+/// emits what it holds -- no section at all, under the version-4 word, for
+/// an empty map. The name rule is not
 /// tolerated: a zero-length name or a byte outside printable ASCII is
 /// refused, as is a section that runs out of bytes mid-entry or carries
 /// bytes past its declared entry count.
@@ -3059,6 +3069,27 @@ mod tests {
             "the canonical rewrite did not collapse the duplicate into one sorted entry"
         );
         println!("  meta duplicates: last-wins on read, one sorted entry on rewrite");
+    }
+
+    /// A section that declares no entry is read as no metadata, and the
+    /// next commit writes the metadata-free state's own image: no section,
+    /// under the version-4 word. Only another writer produces such a
+    /// section, and reading it keeps that writer's store open.
+    #[cfg(not(miri))]
+    #[test]
+    fn a_meta_section_declaring_no_entry_reads_as_none_and_rewrites_as_version_4() {
+        let accts = two_accounts();
+        let good = seal_at(&refs(&accts), 1);
+        let base = plaintext_of(&good);
+        let empty = reseal_v5(&good, |p| {
+            p.truncate(base.len());
+            p.extend_from_slice(&0u16.to_le_bytes());
+        });
+        let parsed = parse_with_key(&empty, test_key()).expect("a section declaring no entry must not strand the store");
+        assert!(parsed.meta.is_empty(), "a section declaring no entry read as {:?}", parsed.meta);
+        let rewritten = seal_meta_at(&refs(&accts), 1, &parsed.meta);
+        assert_eq!(&rewritten[..], &good[..], "the rewrite is not the metadata-free state's version-4 image");
+        println!("  meta, no entry: read as no metadata, rewritten as the version-4 image byte for byte");
     }
 
     /// The 64 KiB cap is refused at encode and at parse, and a section of
