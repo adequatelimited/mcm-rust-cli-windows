@@ -264,8 +264,9 @@ pub enum Error {
     AwaitingBalance,
     /// `add` was asked to store an account as new and the awaiting-balance
     /// mark has no room for its tag: the wallet metadata section would pass
-    /// its cap. `marked` is how many accounts the mark names already.
-    /// Nothing was written.
+    /// its cap. `marked` is how many accounts the mark names already; at 0
+    /// the other metadata fills the section, and the text names the route
+    /// to an account that needs no mark. Nothing was written.
     AwaitingMarkFull { marked: usize },
     /// The chain has shown an account the store held as awaiting balance,
     /// and the commit that clears its mark failed. The handle is poisoned,
@@ -777,6 +778,18 @@ impl fmt::Display for Error {
                  not yet seen, and no operation acts on it until the chain shows it. Its \
                  destination is where it is funded (`address` prints it); once the chain shows the \
                  account, the next `balance` or `status` makes it an ordinary one",
+            ),
+            // No account is marked, so funding one frees nothing: the other
+            // metadata fills the section, and the route needs no mark.
+            Error::AwaitingMarkFull { marked: 0 } => write!(
+                f,
+                "this store has no room to mark an account as awaiting balance: the other wallet \
+                 metadata kept in it leaves no room for a mark under its {}-byte cap, and no \
+                 account is marked, so funding one frees nothing. Nothing was written. Receiving \
+                 needs no mark: `address --account N` prints the address of an account this store \
+                 does not hold, without storing it -- fund it, then `restore --account N` adds it, \
+                 which stores no mark",
+                crate::keystore::format::MAX_META_SECTION
             ),
             Error::AwaitingMarkFull { marked } => write!(
                 f,

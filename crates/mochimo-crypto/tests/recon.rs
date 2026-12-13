@@ -1527,7 +1527,9 @@ fn a_reconcile_interrupted_at_every_step_moves_no_index_ahead_of_its_clearing() 
 
 /// The mark's room is the wallet metadata's: `add` refuses by name, writing
 /// nothing, once the mark would push the section past its cap, and stores
-/// the account at the cap exactly.
+/// the account at the cap exactly. With no account marked, the refusal says
+/// the other metadata leaves no room and names the route that needs no
+/// mark; with one marked, it says funding a marked account makes room.
 #[test]
 fn add_refuses_by_name_when_the_mark_has_no_room() {
     let m = master();
@@ -1548,12 +1550,36 @@ fn add_refuses_by_name_when_the_mark_has_no_room() {
         } else {
             let e = added.err().unwrap_or_else(|| panic!("a mark past the cap was stored"));
             assert_eq!(e, Error::AwaitingMarkFull { marked: 0 });
-            assert!(e.to_string().contains("no room to mark another account"), "{e}");
+            let text = e.to_string();
+            for needle in [
+                "no room to mark an account as awaiting balance",
+                "the other wallet metadata kept in it leaves no room for a mark",
+                "`address --account N`",
+                "then `restore --account N` adds it",
+            ] {
+                assert!(text.contains(needle), "the refusal with no account marked does not say {needle:?}:\n{text}");
+            }
+            assert!(!text.contains("funding one of them makes room"), "the refusal offers a remedy no account can give:\n{text}");
             assert_eq!(ks.generation().unwrap_or_else(|e| panic!("{e}")), generation, "a refused add wrote");
             assert!(ks.view(&TAG).unwrap_or_else(|e| panic!("{e}")).is_none(), "a refused add stored the record");
             assert!(marked_tags(&ks).is_empty());
         }
     }
+
+    // One account marked, and the consumer's value leaving 19 bytes: the
+    // next mark needs 20.
+    let dir = ScratchDir::new("recon-mark-cap-one");
+    let mut ks = Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}"));
+    let _ = ks.adopt_master(&m).unwrap_or_else(|e| panic!("{e}"));
+    let _ = ks.set_wallet_meta("app.example.big", &vec![0x42; room_for_one_mark - 19]).unwrap_or_else(|e| panic!("{e}"));
+    let _added = mochimo_crypto::cli::add::add_account(&mut ks, 0, &m).unwrap_or_else(|e| panic!("{e}"));
+    let e = mochimo_crypto::cli::add::add_account(&mut ks, 1, &m).err().unwrap_or_else(|| panic!("a mark past the cap was stored"));
+    assert_eq!(e, Error::AwaitingMarkFull { marked: 1 });
+    let text = e.to_string();
+    for needle in ["no room to mark another account", "holds the marks of 1 account(s)", "funding one of them makes room"] {
+        assert!(text.contains(needle), "the refusal with an account marked does not say {needle:?}:\n{text}");
+    }
+    assert_eq!(marked_tags(&ks), vec![TAG], "a refused add changed the mark");
 }
 
 /// `restore` and both forms of `import` never mark the account they add:
