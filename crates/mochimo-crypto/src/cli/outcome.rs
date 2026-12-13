@@ -58,6 +58,26 @@ pub struct Upgrade {
     pub to: u16,
 }
 
+/// What a command that cleared an awaiting-balance mark says about the
+/// store's format version: `Some` when that clearing took the last wallet
+/// metadata out of the store, so the command left it at a lower version
+/// than the one it found, which builds that read only the lower one open
+/// again. `None` when the command cleared nothing, and when another
+/// metadata entry keeps the version where it was.
+///
+/// Read while the store is open, as [`Upgraded`] is.
+pub type Lowered = Option<Lowering>;
+
+/// A store's format version lowered by one invocation's clearing of the
+/// awaiting-balance mark: the version the store had when the invocation
+/// opened it, and the lower version it wrote
+/// (`Keystore::format_version`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lowering {
+    pub from: u16,
+    pub to: u16,
+}
+
 /// A spend that was signed and written to the socket, and what the socket
 /// said.
 ///
@@ -280,6 +300,7 @@ pub enum Outcome {
         /// because the chain showed it.
         cleared: bool,
         upgraded: Upgraded,
+        lowered: Lowered,
     },
     /// `settle` asked the chain what became of a reservation.
     Settled {
@@ -319,11 +340,13 @@ pub enum Outcome {
 
     // ---- one account, and the whole store, reconciled now ---------------
     /// `status` compared one account against the chain and got an answer.
-    /// `cleared` says the answer cleared the account's awaiting-balance mark.
+    /// `cleared` says the answer cleared the account's awaiting-balance mark,
+    /// and `lowered` says the clearing lowered the store's version.
     Status {
         tag: Tag,
         status: AccountStatus,
         cleared: bool,
+        lowered: Lowered,
     },
     /// `status` on an account awaiting balance: `add` stored it as new, it
     /// is still marked and at key position 0, and the chain's fresh answer is
@@ -333,26 +356,36 @@ pub enum Outcome {
     /// `status` found a divergence. This answers the question rather than
     /// refusing the command, so it exits 0 with the same report a refusal
     /// prints. `cleared` says the chain's answer cleared the account's
-    /// awaiting-balance mark.
+    /// awaiting-balance mark, and `lowered` says the clearing lowered the
+    /// store's version.
     StatusDiverged {
         tag: Tag,
         divergence: Box<Divergence>,
         cleared: bool,
+        lowered: Lowered,
     },
     /// `status` could not ask the question at all.
     StatusRefused { divergence: Box<Divergence> },
     /// `reconcile` reported the store and acted, or declined to. `to` is the
-    /// index named with `--advance-to` or `--rollback-to`.
+    /// index named with `--advance-to` or `--rollback-to`; `lowered` says the
+    /// review's clearing of awaiting-balance marks lowered the store's
+    /// version.
     Reconciled {
         tag: Tag,
         to: u32,
         reviewed: Reviewed,
         upgraded: Upgraded,
+        lowered: Lowered,
     },
     /// `discover` asked the node about a range of derived indices.
     /// `cleared` names the held accounts, by index, whose awaiting-balance
-    /// mark was cleared because the node resolved them.
-    Discovered { sweep: Sweep, cleared: Vec<u32> },
+    /// mark was cleared because the node resolved them, and `lowered` says
+    /// that clearing lowered the store's version.
+    Discovered {
+        sweep: Sweep,
+        cleared: Vec<u32>,
+        lowered: Lowered,
+    },
     /// `discover` on a store with no master to derive from.
     DiscoverNeedsMaster,
     /// `discover` stopped part-way. No extent is reported for indices it never
@@ -499,6 +532,7 @@ pub enum Outcome {
         /// Whether the held account's awaiting-balance mark was cleared.
         cleared: bool,
         upgraded: Upgraded,
+        lowered: Lowered,
     },
     /// `import` could not place the account.
     ImportRefused { account: u32, failure: RestoreFailure },
@@ -512,6 +546,7 @@ pub enum Outcome {
         /// Whether the held account's awaiting-balance mark was cleared.
         cleared: bool,
         upgraded: Upgraded,
+        lowered: Lowered,
     },
     /// `import --extension-export` could not decrypt, verify or place it.
     ExtensionImportRefused { tag: Tag, failure: RestoreFailure },

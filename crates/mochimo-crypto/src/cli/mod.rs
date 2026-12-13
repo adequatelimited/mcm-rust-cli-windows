@@ -377,6 +377,17 @@ fn upgraded<M: Medium>(store: &Keystore<M>) -> outcome::Upgraded {
     })
 }
 
+/// What a command that may clear an awaiting-balance mark reports about the
+/// store's format version once its commits are made: `Some` only when it
+/// cleared a mark and the store is now below `opened`, the version it had
+/// before the command wrote anything ([`outcome::Lowered`]). A clearing is
+/// the only commit a command line verb makes that empties the wallet
+/// metadata, so it is the only one this names.
+fn lowered<M: Medium>(store: &Keystore<M>, opened: u16, cleared: bool) -> outcome::Lowered {
+    let now = store.format_version();
+    (cleared && now < opened).then_some(outcome::Lowering { from: opened, to: now })
+}
+
 fn cmd_restore<M: Medium, T: Transport>(
     mut store: Keystore<M>,
     client: &MeshClient<T>,
@@ -387,6 +398,7 @@ fn cmd_restore<M: Medium, T: Transport>(
     let Some(m) = master else {
         return Outcome::RestoreNeedsMaster;
     };
+    let opened = store.format_version();
     match restore::restore_account(&mut store, client, m, account, scan_to) {
         Ok(r) => Outcome::Restored {
             account,
@@ -394,6 +406,7 @@ fn cmd_restore<M: Medium, T: Transport>(
             held_at: r.held_at,
             cleared: r.cleared,
             upgraded: upgraded(&store),
+            lowered: lowered(&store, opened, r.cleared),
         },
         Err(failure) => Outcome::RestoreRefused { account, failure },
     }
@@ -409,6 +422,7 @@ pub fn run_import<M: Medium, T: Transport>(
     account: u32,
     scan_to: Option<u32>,
 ) -> Report {
+    let opened = store.format_version();
     let outcome = match restore::import_sdk_account(&mut store, &client, sdk_master, account, scan_to) {
         Ok(r) => Outcome::Imported {
             account,
@@ -416,6 +430,7 @@ pub fn run_import<M: Medium, T: Transport>(
             held_at: r.held_at,
             cleared: r.cleared,
             upgraded: upgraded(&store),
+            lowered: lowered(&store, opened, r.cleared),
         },
         Err(failure) => Outcome::ImportRefused { account, failure },
     };
@@ -433,6 +448,7 @@ pub fn run_import_extension<M: Medium, T: Transport>(
     tag: &Tag,
     scan_to: Option<u32>,
 ) -> Report {
+    let opened = store.format_version();
     let outcome = match restore::import_extension_account(&mut store, &client, export_text, password, tag, scan_to) {
         Ok(r) => Outcome::ExtensionImported {
             account_index: r.account_index,
@@ -441,6 +457,7 @@ pub fn run_import_extension<M: Medium, T: Transport>(
             held_at: r.restored.held_at,
             cleared: r.restored.cleared,
             upgraded: upgraded(&store),
+            lowered: lowered(&store, opened, r.restored.cleared),
         },
         Err(failure) => Outcome::ExtensionImportRefused { tag: *tag, failure },
     };
@@ -837,9 +854,14 @@ fn cmd_discover<M: Medium, T: Transport>(
     let Some(master) = master else {
         return Outcome::DiscoverNeedsMaster;
     };
+    let opened = store.format_version();
     match discover::sweep(&store, client, master, to) {
         Ok(sweep) => match discover::clear_shown(&mut store, &sweep) {
-            Ok(cleared) => Outcome::Discovered { sweep, cleared },
+            Ok(cleared) => Outcome::Discovered {
+                lowered: lowered(&store, opened, !cleared.is_empty()),
+                sweep,
+                cleared,
+            },
             Err(e) => Outcome::Failed(e),
         },
         Err(discover::SweepFailure::ChainUnreachable {
@@ -895,12 +917,16 @@ fn cmd_status<M: Medium, T: Transport>(
     master: Option<&Secret<SEED_LEN>>,
     scan_to: Option<u32>,
 ) -> Outcome {
+    let opened = store.format_version();
     match reconcile::status(&mut store, client, tag, master, scan_to) {
         Ok(reconcile::Status::Awaiting(address)) => Outcome::StatusAwaiting { tag: *tag, address },
         Ok(reconcile::Status::Compared { compared, cleared }) => {
             let mut outcome = status_outcome(tag, compared);
-            if let Outcome::Status { cleared: c, .. } | Outcome::StatusDiverged { cleared: c, .. } = &mut outcome {
+            if let Outcome::Status { cleared: c, lowered: l, .. } | Outcome::StatusDiverged { cleared: c, lowered: l, .. } =
+                &mut outcome
+            {
                 *c = cleared;
+                *l = lowered(&store, opened, cleared);
             }
             outcome
         }
@@ -923,6 +949,7 @@ pub fn status_outcome(tag: &Tag, compared: core::result::Result<AccountStatus, D
             tag: *tag,
             status,
             cleared: false,
+            lowered: None,
         },
         Err(Divergence::CannotReconcile {
             cause: Error::NoSuchAccount,
@@ -935,6 +962,7 @@ pub fn status_outcome(tag: &Tag, compared: core::result::Result<AccountStatus, D
             tag: *tag,
             divergence: Box::new(d),
             cleared: false,
+            lowered: None,
         },
         Err(d) => Outcome::StatusRefused {
             divergence: Box::new(d),
@@ -1387,6 +1415,7 @@ fn cmd_reconcile<M: Medium, T: Transport>(
     to: u32,
     direction: Direction,
 ) -> Outcome {
+    let opened = store.format_version();
     let reviewed = match direction {
         Direction::Advance => reconcile::advance_acknowledged(&mut store, client, tag, master, to),
         Direction::Rollback => reconcile::rollback_acknowledged(&mut store, client, tag, master, to),
@@ -1395,8 +1424,9 @@ fn cmd_reconcile<M: Medium, T: Transport>(
         Ok(reviewed) => Outcome::Reconciled {
             tag: *tag,
             to,
-            reviewed,
             upgraded: upgraded(&store),
+            lowered: lowered(&store, opened, !reviewed.cleared.is_empty()),
+            reviewed,
         },
         Err(e) => Outcome::Failed(e),
     }

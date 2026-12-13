@@ -1946,6 +1946,8 @@ fn status_clears_the_mark_the_first_time_the_chain_shows_the_account() {
     assert_eq!(r.code, Code::Ok, "{}", r.text);
     assert_says(&r, "in sync", "the shown account");
     assert_says(&r, "its awaiting-balance mark was cleared", "the page names the write");
+    assert_says(&r, "This store is format version 4 again", "the version the clearing left");
+    assert_says(&r, "one that reads version 4 and not 5, opens it again", "the builds that open it again");
     assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "status did not clear the mark before it returned");
 
     let r = cli::run(open("status absent again"), MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])), &status);
@@ -1956,6 +1958,7 @@ fn status_clears_the_mark_the_first_time_the_chain_shows_the_account() {
 
     let r = cli::run(open("status shown again"), MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 9))])), &status);
     assert!(!r.text.contains("mark was cleared"), "a second sighting reported a write it did not make:\n{}", r.text);
+    assert!(!r.text.contains("format version"), "a second sighting reported a version it did not write:\n{}", r.text);
 }
 
 /// `reconcile` reconciles the whole store, so it clears the mark of every
@@ -1974,6 +1977,7 @@ fn reconcile_clears_the_mark_of_every_account_the_chain_shows() {
     assert_says(&r, "One write was made besides this decision's", "the clearing");
     assert_says(&r, "advanced account", "the decision");
     assert!(!r.text.contains(&format!("account {}: the node did not resolve", hexs(&tag1))), "the awaiting account was reported as diverged:\n{}", r.text);
+    assert!(!r.text.contains("version 4 again"), "a clearing that left a mark behind named version 4:\n{}", r.text);
     assert_eq!(marked_on_disk(&dir), (vec![tag1], 5), "reconcile did not clear the shown account's mark, or cleared the other");
     assert_eq!(stored_index(&dir), 2);
 
@@ -1999,6 +2003,7 @@ fn discover_and_restore_clear_the_mark_of_a_held_account_the_node_resolves() {
     assert_eq!(r.code, Code::Ok, "{}", r.text);
     assert_says(&r, "One write was made: the node resolved account(s)", "discover names the clearing");
     assert!(!r.text.contains("the store is unchanged"), "discover said nothing was written:\n{}", r.text);
+    assert!(!r.text.contains("version 4 again"), "a clearing that left a mark behind named version 4:\n{}", r.text);
     assert_eq!(marked_on_disk(&dir), (vec![tag1], 5), "discover did not clear the resolved account's mark");
     let ks = reopen("cli discover again", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
     let r = cli::run(ks, chain(), &Command::Discover { to: 2 });
@@ -2014,7 +2019,53 @@ fn discover_and_restore_clear_the_mark_of_a_held_account_the_node_resolves() {
     );
     assert_eq!(r.code, Code::Ok, "{}", r.text);
     assert_says(&r, "nothing was added or moved, and the chain has shown this account", "restore names the clearing");
+    assert_says(&r, "This store is format version 4 again", "restore names the version its clearing left");
     assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "restore did not clear the held account's mark");
+}
+
+/// A page that reports a clearing names the lower version only when the
+/// clearing took the last wallet metadata out: beside a consumer's entry the
+/// store stays version 5 and `status` says nothing of a version, and an
+/// `import --extension-export` of a held account whose mark was the only
+/// metadata says the store is version 4 again.
+#[test]
+fn a_clearing_names_the_lower_version_only_when_it_empties_the_metadata() {
+    let m = master();
+    let (dir, mut ks) = marked_store("cli-clear-beside-meta");
+    let _durable = ks.set_wallet_meta("app.example.labels", b"label").unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 9))])), &Command::Status { tag: TAG, scan_to: None });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "its awaiting-balance mark was cleared", "the clearing beside a consumer's entry");
+    assert!(!r.text.contains("format version"), "a clearing that left metadata behind named a version:\n{}", r.text);
+    assert_eq!(marked_on_disk(&dir), (Vec::new(), 5), "the consumer's entry did not keep the store at version 5");
+
+    // The export holds the store's own account 1, which `add` marked.
+    let tag1 = mochimo_crypto::derive::derive_account_tag(&m, 1);
+    let (dir, mut ks) = store("cli-clear-ext-import");
+    let _added = mochimo_crypto::cli::add::add_account(&mut ks, 1, &m).unwrap_or_else(|e| panic!("{e}"));
+    let export = extension_export::export(&m, extension_export::PASSWORD, &[extension_export::record(&m, 1, -1)]);
+    let first = mochimo_crypto::derive::derive_account(&m, 1).first_key().implicit_address();
+    let chain = MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 9)), (tag1, ChainState::At(first, 900))]));
+    let r = cli::run_import_extension(ks, chain, &export, extension_export::PASSWORD.as_bytes(), &tag1, None);
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "nothing was added or moved, and the chain has shown this account", "the import names the clearing");
+    assert_says(&r, "This store is format version 4 again", "the import names the version its clearing left");
+    assert_says(&r, "one that reads version 4 and not 5, opens it again", "the builds that open it again");
+    assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "the import did not clear the held account's mark");
+
+    // `reconcile` and `discover`, each clearing the only mark.
+    let (dir, ks) = marked_store("cli-clear-reconcile-last");
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(2), 5))])), &Command::Reconcile { tag: TAG, advance_to: 2 });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "One write was made besides this decision's", "reconcile names the clearing");
+    assert_says(&r, "This store is format version 4 again", "reconcile names the version its clearing left");
+    assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "reconcile did not clear the only mark");
+    let (dir, ks) = marked_store("cli-clear-discover-last");
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 9))])), &Command::Discover { to: 1 });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "One write was made: the node resolved account(s)", "discover names the clearing");
+    assert_says(&r, "This store is format version 4 again", "discover names the version its clearing left");
+    assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "discover did not clear the only mark");
 }
 
 /// What an awaiting account's pages say is only what the wallet knows: the

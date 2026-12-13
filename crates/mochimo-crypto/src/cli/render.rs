@@ -11,8 +11,8 @@
 //! store's format-version change from where the store was open.
 
 use super::outcome::{
-    AccountLine, Decided, Outcome, Shipped, StakeInfoPage, StakingContext, StakingRefusal, StakingShipped, Upgrade,
-    Upgraded, ValidatorShipped,
+    AccountLine, Decided, Lowered, Lowering, Outcome, Shipped, StakeInfoPage, StakingContext, StakingRefusal,
+    StakingShipped, Upgrade, Upgraded, ValidatorShipped,
 };
 use super::{
     cannot_render, destination, hex_bytes, no_such_account, reservation_lines, state_of, Code,
@@ -53,6 +53,22 @@ fn added_upgrade(upgraded: Upgraded) -> String {
              and nothing needs to be."
         ),
         other => upgrade(other),
+    }
+}
+
+/// The note a page that reports a clearing of the awaiting-balance mark
+/// carries when that clearing took the last wallet metadata out of the
+/// store: the version it is again, and the builds that open it again. Empty
+/// for a clearing beside which other metadata keeps the version, as for
+/// every page that cleared nothing.
+fn lowered_note(lowered: Lowered) -> String {
+    match lowered {
+        Some(Lowering { from, to }) if to < from => format!(
+            "\n\nThis store is format version {to} again: clearing the awaiting-balance mark left it \
+             holding no wallet metadata, and it was version {from} until this command. An older \
+             build of this wallet, one that reads version {to} and not {from}, opens it again."
+        ),
+        _ => String::new(),
     }
 }
 
@@ -320,6 +336,7 @@ fn outcome(outcome: &Outcome) -> Report {
             held_at,
             cleared,
             upgraded,
+            lowered,
         } => {
             let restored_tag = match destination(&found.tag) {
                 Ok(d) => d,
@@ -344,12 +361,13 @@ fn outcome(outcome: &Outcome) -> Report {
                 "restored account {account}\n  destination  {}\n  index    {} (from the chain, \
                  never assumed)\n  address  {}\n  balance  {} nanoMCM\n  {what}\n\nthe index came from \
                  scanning derived addresses against the one the chain holds for this tag. \
-                 Position 0 is a match like any other, never a default.{}",
+                 Position 0 is a match like any other, never a default.{}{}",
                 restored_tag,
                 found.index.get(),
                 hex_bytes(&found.address),
                 found.balance,
-                upgrade(*upgraded)
+                upgrade(*upgraded),
+                lowered_note(*lowered)
             ))
         }
 
@@ -499,10 +517,12 @@ fn outcome(outcome: &Outcome) -> Report {
             tag,
             status,
             cleared,
+            lowered,
         } => {
             let mut page = status_page(tag, status);
             if *cleared && page.code == Code::Ok {
                 page.text.push_str(&format!("\n\nOne write was made: {MARK_CLEARED}."));
+                page.text.push_str(&lowered_note(*lowered));
             }
             page
         }
@@ -526,16 +546,18 @@ fn outcome(outcome: &Outcome) -> Report {
             tag,
             divergence,
             cleared,
+            lowered,
         } => match destination(tag) {
             Err(e) => cannot_render(tag, &e),
             Ok(dest) => Report::ok(format!(
                 "{dest}\n  state    DIVERGED -- every operation on this account is refused \
-                 until it is reconciled. Other accounts in this store are not. {}\n\n{divergence}{}",
+                 until it is reconciled. Other accounts in this store are not. {}\n\n{divergence}{}{}",
                 match cleared {
                     false => "Nothing was changed.".to_string(),
                     true => format!("Nothing was changed but this: {MARK_CLEARED}."),
                 },
-                super::next_steps(core::slice::from_ref(&**divergence))
+                super::next_steps(core::slice::from_ref(&**divergence)),
+                lowered_note(*lowered)
             )),
         },
         Outcome::StatusRefused { divergence } => Report::refused(format!("{divergence}")),
@@ -545,9 +567,22 @@ fn outcome(outcome: &Outcome) -> Report {
             to,
             reviewed,
             upgraded,
-        } => reconciled(tag, *to, reviewed, *upgraded),
+            lowered,
+        } => {
+            let mut page = reconciled(tag, *to, reviewed, *upgraded);
+            page.text.push_str(&lowered_note(*lowered));
+            page
+        }
 
-        Outcome::Discovered { sweep, cleared } => discovered(sweep, cleared),
+        Outcome::Discovered {
+            sweep,
+            cleared,
+            lowered,
+        } => {
+            let mut page = discovered(sweep, cleared);
+            page.text.push_str(&lowered_note(*lowered));
+            page
+        }
         Outcome::DiscoverNeedsMaster => Report::refused(
             "this store holds no master seed (its accounts are imported), so no account index \
              can be derived from it and there is nothing to sweep; `address` with no argument \
@@ -628,7 +663,12 @@ fn outcome(outcome: &Outcome) -> Report {
             held_at,
             cleared,
             upgraded,
-        } => imported(*account, found, held_at.as_ref(), *cleared, *upgraded),
+            lowered,
+        } => {
+            let mut page = imported(*account, found, held_at.as_ref(), *cleared, *upgraded);
+            page.text.push_str(&lowered_note(*lowered));
+            page
+        }
         Outcome::ImportRefused { account, failure } => Report::refused(format!(
             "import of SDK account {account}: {failure}\n  Nothing was written to the store."
         )),
@@ -640,7 +680,12 @@ fn outcome(outcome: &Outcome) -> Report {
             held_at,
             cleared,
             upgraded,
-        } => extension_imported(*account_index, *recorded, found, held_at.as_ref(), *cleared, *upgraded),
+            lowered,
+        } => {
+            let mut page = extension_imported(*account_index, *recorded, found, held_at.as_ref(), *cleared, *upgraded);
+            page.text.push_str(&lowered_note(*lowered));
+            page
+        }
         Outcome::ExtensionImportRefused { tag, failure } => Report::refused(format!(
             "import of the export's account for 0x{}: {failure}\n  Nothing was written to the store, \
              and nothing the export decrypted to was written anywhere.",
