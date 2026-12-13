@@ -903,6 +903,16 @@ impl<M: Medium> Keystore<M> {
     /// wrote a lower one (the last name removed from a version-5 store),
     /// which every build that opened the store before still opens. The
     /// version on disk now is [`Keystore::format_version`].
+    ///
+    /// The comparison is with the version opened, for the handle's whole
+    /// life, so a long-lived handle reports only a raise above that version.
+    /// One opened at version 5 that lowers the store to 4 (the last name
+    /// removed, or the last awaiting-balance mark cleared) and then raises
+    /// it to 5 again reports `None` for the second raise, although builds
+    /// that read version 4 and not 5 opened the store between the two and
+    /// do not after. A consumer that holds one handle across writes and
+    /// reports each crossing compares [`Keystore::format_version`] before
+    /// and after each write.
     pub fn upgraded_from(&self) -> Option<u16> {
         (self.on_disk_version > self.opened_version).then_some(self.opened_version)
     }

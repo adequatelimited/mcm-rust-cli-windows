@@ -12,8 +12,10 @@ Pull request #1 — wallet-scoped metadata, and accounts stored before they are 
 ### Compatibility
 
 - A store without wallet metadata stays format version 4, written byte for byte as earlier builds write it, and every earlier build opens it.
-- A store is version 5 only while it holds wallet metadata: a consumer's own entries, or the mark an `add` leaves. The mark clears at the first sighting of each marked account, and the commit that clears the last of it, with no other entry left, writes version 4 (on Windows it also makes the superseded version-5 slot vacant).
+- A store is version 5 only while it holds wallet metadata: a consumer's own entries, or the mark an `add` leaves. A marked account's tag leaves the mark when a command that clears marks sees the account on the chain, and the commit that clears the last of it, with no other entry left, writes version 4 (on Windows it also makes the superseded version-5 slot vacant).
 - Earlier builds — Tawara 0.1.0, desktop and mobile, and earlier command-line builds — refuse a version-5 store as an unsupported version, from its version word, before decrypting anything, and change nothing on disk.
+- One edge on Windows: earlier builds admit an image of at most 12,779,632 bytes, the image of 65,536 accounts (`112 + 195 × 65,536`), and this build's limit adds the 65,536-byte metadata section. A version-5 image whose records and section pass `195 × 65,536` bytes — 65,200 accounts or more with a full section, and only the full 65,536 accounts with the mark alone — written into the second slot file is taken by such a build for a torn write, and it opens the previous version-3 or version-4 image instead, for one commit's span: this build's next commit moves the long image into the first slot, which such a build refuses as too long. A commit by the earlier build in that span writes over the long image and loses only what the raising commit added, an account `add` stored and never signed from, or wallet metadata.
+- Three texts change for every store, metadata or not: the unsupported-version refusal says this build reads versions 3, 4 and 5 and writes version 4, or 5 while the store holds wallet metadata; the `balance` and `status` line for a reservation carried over from version 3 adds that the store is re-sealed as version 5 once it holds wallet metadata; and the image-length refusal names the larger maximum, 12,845,168 bytes in place of 12,779,632.
 - This build reads versions 3, 4 and 5, a version-5 image with no section included, which the first version-5 builds wrote for every store; its next commit writes version 4.
 - A seed phrase recovers the same accounts in every build.
 - A command whose write raises a store's version says so on its page, and a page that reports clearing the mark's last entry says when the store is now version 4.
@@ -24,7 +26,8 @@ Pull request #1 — wallet-scoped metadata, and accounts stored before they are 
 
 - `Error` has four new variants: `MetaNameReserved`, `AwaitingBalance`, `AwaitingMarkFull { marked }` and `AwaitingMarkNotCleared { cause }`.
 - `keystore::RESERVED_META_PREFIX` (`mochimo-crypto.`) is new. `set_wallet_meta` and `remove_wallet_meta` refuse a name under it with `MetaNameReserved`; `wallet_meta_value` reads one.
-- `Keystore::upgraded_from()` is `Some` only when a commit wrote a higher version than the one the handle opened; at 2.0.0 it was `Some` for any change. `Keystore::format_version()` is new: the version on disk now, which moves both ways.
+- `Keystore::upgraded_from()` is `Some` only when a commit wrote a higher version than the one the handle opened; at 2.0.0 it was `Some` for any change. `Keystore::format_version()` is new: the version on disk now, which moves both ways. `upgraded_from()` compares with the version opened for the handle's whole life, so a long-lived handle that lowers the store and raises it again reports no crossing for the second raise; a consumer that holds one handle across writes compares `format_version()` before and after each write.
+- The wallet constructors write. `Wallet::open`, `open_with`, `open_with_progress`, `open_or_return`, `open_or_return_with` and `open_or_return_with_progress` make one commit, only when the store holds an awaiting-balance mark and the chain shows a marked account, taking its tag out of the mark; at 2.0.0 opening wrote nothing. That commit can lower the store's version, from 5 to 4 when the mark was its only metadata. When it fails, the open is refused with a `StartupRefusal` whose report for each shown account is `Divergence::CannotReconcile` carrying `AwaitingMarkNotCleared`, even when other accounts reconciled, and the store the `open_or_return*` forms hand back is poisoned: the caller drops it and opens the store again from disk.
 - `cli::outcome::Upgraded` is `Option<Upgrade>`, with the new `Upgrade { from, to }`; at 2.0.0 it was `Option<u16>`. `cli::outcome::Lowered`, `Option<Lowering { from, to }>`, is new.
 - The wallet partitions its accounts in three: `Wallet::awaiting_balance()` beside `accounts()` and `diverged()`, with `is_awaiting_balance()` and `wallet::AwaitingBalance`. `accounts()` and `diverged()` together no longer cover every stored account, so a caller that lists both lists the third too; and `Wallet::open` returns `Ok` for a store whose only accounts are awaiting balance, which 2.0.0 refused.
 - `cli::reconcile::status` and `cli::reconcile::Status` are new. `cli::reconcile::Outcome` has the new variant `Awaiting`, and `cli::reconcile::Reviewed` the new field `cleared`.
@@ -33,11 +36,20 @@ Pull request #1 — wallet-scoped metadata, and accounts stored before they are 
 - `cli::outcome::Outcome` has the new variants `Added { added, upgraded, defaulted }` and `StatusAwaiting { tag, address }`. `Balance` has the new field `awaiting`; `Status` and `StatusDiverged` have `cleared` and `lowered`; `Restored` has `cleared` and `lowered`; `Imported` and `ExtensionImported` have `cleared`, `upgraded` and `lowered`; `Reconciled` has `lowered`; `Discovered` has `cleared` and `lowered`; `ValidatorSent` and `StakingSent` have `upgraded`.
 - `keystore::AccountView` has the new field `account_index`. `Account::account_index()` and `Keystore::highest_account_index()` are new.
 
+### For a consumer built on pull request #1's head
+
+Builds from the pull request's own head, `58b0715`, also call themselves 2.0.0. Beside everything above, these change for them:
+
+- Those builds inferred awaiting balance from an account's shape; this release holds only a marked account as awaiting. An account those builds' `add` stored carries no mark, and neither does a new wallet's account 0, so each is refused on *account not found*, with its report, until the chain shows it, and it cannot be marked afterwards: `add_derived` answers `AlreadyStored` for it and the marking write is insert-only. Funding the account ends the refusals.
+- `cli::add::add_account` now marks the account it stores, in the same commit, so on a store without metadata it writes version 5 until the chain shows the account and a command clears the mark.
+- `cli::outcome::Outcome::Added` is the struct variant `Added { added, upgraded, defaulted }`; at that head it was the tuple `Added(add::Added)`.
+- `cli::add::next_account_index`, past `u32::MAX`, refuses with a range error whose `what` is `the next account index, one past the highest stored; name an index with --account` and whose `got` is 4,294,967,296, the successor that does not exist; at that head they were `account index` and 4,294,967,295.
+
 ### The metadata budget
 
 - The 65,536-byte cap covers the whole section: its two-byte count word and every entry, the library's own included. An entry costs `1 + name length + 2 + value length` bytes.
 - The awaiting-balance mark is one entry, under the 23-byte name `mochimo-crypto.awaiting`, whose value is 20 bytes per marked account: `26 + 20 × n` bytes for `n` marked accounts. The first marked account costs 46 bytes, 48 with the count word in a store with no other entry, and each further one 20.
-- A consumer that sizes one value to the whole budget, `65,536 − 2 − 1 − name length − 2` bytes, is refused with a range error naming `wallet meta section` while a mark exists, and `add` is refused with `AwaitingMarkFull` while a consumer's values leave no room for the mark's next 20 bytes (46 for its first). Both refusals write nothing. A mark leaves the budget when the chain shows its account.
+- A consumer that sizes one value to the whole budget, `65,536 − 2 − 1 − name length − 2` bytes, is refused with a range error naming `wallet meta section` while a mark exists, and `add` is refused with `AwaitingMarkFull` while a consumer's values leave no room for the mark's next 20 bytes (46 for its first). Both refusals write nothing. A mark leaves the budget when it is cleared, once the chain shows its account. With no account marked, `AwaitingMarkFull` names the route that needs no mark: `address --account N` for the address to fund, then `restore --account N`.
 
 ### Fixes
 
@@ -61,6 +73,14 @@ Pull request #1 — wallet-scoped metadata, and accounts stored before they are 
 - The comment on the `windows-sys` dependency says this crate is the only dependent of version 0.61 in the lockfile.
 - README and the specification state what a first sighting at key position 0 rests on — a ledger that keeps emptied tags, and an honest node serving the chain the store is used against — and that a store is used against one chain only.
 - The metadata writes' docs say a failed write poisons the session as any failed commit does.
+- `reconcile` clears the marks of the accounts the chain showed ahead of its advance or rollback, once its last cancel check has passed, so a failed clearing moves no index and no page leaves out a move that was written.
+- The docs name the commands that clear a mark and the refusals that return before clearing, and the pages name what clears one: the next `balance` or `status` once the chain shows the account.
+- An import refused because its clearing commit failed no longer says nothing was written to the store.
+- The clearing failure's text names the step on Windows after which the mark is already cleared and running the command again changes nothing.
+- `add` on a version-3 store says the clearing leaves it at version 4, not 3, and which builds never open it again; a clearing page says the store is now version 4, never version 4 again.
+- The help's command list says `discover` adds nothing, as its closing paragraph and README do.
+- `AwaitingMarkFull` with no account marked names the route that needs no mark instead of funding one.
+- Tests cover `status` on no answer and on a sighting at another position, a marked account past position 0, a marked account in sync beside the one `reconcile` moves, an unexplained reservation on a marked account, the restore cancel walk's count, and `reconcile`'s clearing and move interrupted at every step.
 - The crate is version 3.0.0, and this changelog is new.
 
 ## Before 3.0.0
