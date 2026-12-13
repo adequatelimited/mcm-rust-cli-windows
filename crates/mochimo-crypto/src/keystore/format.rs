@@ -135,7 +135,7 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::account::{Account, AccountKind, AccountRecord, KeyMaterial, StreamId, WotsIndex, FIRST_KEY_LEN};
 use crate::addr::Tag;
@@ -280,7 +280,80 @@ pub(crate) struct RecordRef<'a> {
 /// or prunes, and the library reads only its own entry, the awaiting-balance
 /// mark under the reserved prefix (`keystore::RESERVED_META_PREFIX`).
 /// `BTreeMap` gives the canonical byte-ascending name order for free.
-pub(crate) type WalletMeta = BTreeMap<String, Vec<u8>>;
+///
+/// A consumer may keep private text here, so the map scrubs what it held as
+/// the store body does: every value is a `Zeroizing` buffer, overwritten
+/// when it is replaced, removed or dropped, and every name is overwritten
+/// when its entry is removed or the map is dropped. The `Debug` impl counts
+/// the entries and prints no name and no value. The bounds are I6's: a page
+/// the kernel has written to swap, a core dump or an attached debugger are
+/// outside what an overwrite on drop reaches.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct WalletMeta(BTreeMap<String, Zeroizing<Vec<u8>>>);
+
+impl WalletMeta {
+    /// The value stored under `name`, if any.
+    pub(crate) fn get(&self, name: &str) -> Option<&[u8]> {
+        self.0.get(name).map(|value| value.as_slice())
+    }
+
+    /// Whether a value is stored under `name`.
+    pub(crate) fn contains_key(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    /// Whether the map holds no entry, so an image of it carries no section.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The number of entries.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Every entry, in byte-ascending name order: the section's order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.0.iter().map(|(name, value)| (name.as_str(), value.as_slice()))
+    }
+
+    /// Store `value` under `name`, replacing any value already there. A name
+    /// already present keeps its stored copy, so no second copy of it is
+    /// made; the replaced value is overwritten as it drops.
+    pub(crate) fn insert(&mut self, name: &str, value: Zeroizing<Vec<u8>>) {
+        match self.0.get_mut(name) {
+            Some(stored) => *stored = value,
+            None => {
+                self.0.insert(name.to_owned(), value);
+            }
+        }
+    }
+
+    /// Remove the entry under `name`, if any, overwriting its name here and
+    /// its value as it drops.
+    pub(crate) fn remove(&mut self, name: &str) {
+        if let Some((mut stored, _value)) = self.0.remove_entry(name) {
+            stored.zeroize();
+        }
+    }
+}
+
+impl Drop for WalletMeta {
+    /// Overwrite every name. Each value is a `Zeroizing` buffer, which
+    /// overwrites itself as the entry drops.
+    fn drop(&mut self) {
+        for (mut name, _value) in core::mem::take(&mut self.0) {
+            name.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for WalletMeta {
+    /// The number of entries, and nothing a consumer stored.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalletMeta").field("entries", &self.0.len()).finish()
+    }
+}
 
 /// The parsed state: generation, the sorted slots and the wallet metadata.
 pub(crate) struct Parsed {
@@ -333,7 +406,7 @@ pub(crate) fn checked_meta_name(name: &str) -> Result<()> {
 /// plus one `name_len | name | value_len | value` entry per pair.
 pub(crate) fn meta_section_len(meta: &WalletMeta) -> Option<usize> {
     let mut total = 2usize;
-    for (name, value) in meta {
+    for (name, value) in meta.iter() {
         total = total.checked_add(1)?.checked_add(name.len())?.checked_add(2)?.checked_add(value.len())?;
     }
     Some(total)
@@ -344,14 +417,16 @@ pub(crate) fn meta_section_len(meta: &WalletMeta) -> Option<usize> {
 /// version 4. Entries
 /// come out sorted by name byte-ascending, one entry per name -- the
 /// in-memory map is the truth, so duplicates and unsorted input cannot
-/// survive a rewrite.
+/// survive a rewrite. The bytes are a copy of every name and value, so they
+/// are built in a `Zeroizing` buffer allocated at exact capacity, which
+/// never reallocates and is overwritten when [`encode`] drops it.
 ///
 /// # Errors
 ///
 /// [`Error::Range`] when the section would exceed [`MAX_META_SECTION`], and
 /// [`Error::Corrupt`] when a name in the map breaks the name rule (a map
 /// built only through the parser and `checked_meta_name` cannot hold one).
-fn meta_section(meta: &WalletMeta) -> Result<Option<Vec<u8>>> {
+fn meta_section(meta: &WalletMeta) -> Result<Option<Zeroizing<Vec<u8>>>> {
     if meta.is_empty() {
         return Ok(None);
     }
@@ -367,12 +442,12 @@ fn meta_section(meta: &WalletMeta) -> Result<Option<Vec<u8>>> {
             got: len as u64,
         });
     }
-    let mut out = Vec::with_capacity(len);
+    let mut out: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(len));
     out.extend_from_slice(&u16::try_from(meta.len()).map_err(|_| Error::Corrupt {
         what: "wallet meta entry count",
         offset: 0,
     })?.to_le_bytes());
-    for (name, value) in meta {
+    for (name, value) in meta.iter() {
         let at = out.len();
         // The API's own name rule, mapped to the encoder's error: a name in
         // the in-memory map that breaks it is a writer bug, reported as
@@ -473,7 +548,7 @@ pub(crate) fn encode(
     // violation refuses the write instead of producing an out-of-policy file.
     let meta_bytes = meta_section(meta)?;
     let len = image_len(records.len())
-        .and_then(|len| len.checked_add(meta_bytes.as_ref().map_or(0, Vec::len)))
+        .and_then(|len| len.checked_add(meta_bytes.as_ref().map_or(0, |section| section.len())))
         .ok_or(Error::Corrupt {
             what: "image length overflow",
             offset: 0,
@@ -1099,7 +1174,7 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
     // The wallet-scoped metadata, version 5 only: everything the records
     // left, already bounded at MAX_META_SECTION by the length check above.
     // Versions 3 and 4 never reach this arm with bytes remaining.
-    let mut meta: WalletMeta = BTreeMap::new();
+    let mut meta = WalletMeta::default();
     if f.version == VERSION && !c.rest.is_empty() {
         meta = parse_meta_section(&mut c)?;
     }
@@ -1138,7 +1213,7 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
 /// `Corrupt`, with the offset where parsing stopped, for every refusal here.
 fn parse_meta_section(c: &mut Cursor<'_>) -> Result<WalletMeta> {
     let count = u16::from_le_bytes(*c.take::<2>("wallet meta entry count")?);
-    let mut meta: WalletMeta = BTreeMap::new();
+    let mut meta = WalletMeta::default();
     for _ in 0..count {
         let at = c.offset;
         let name_len = c.take::<1>("wallet meta name length")?[0] as usize;
@@ -1163,9 +1238,11 @@ fn parse_meta_section(c: &mut Cursor<'_>) -> Result<WalletMeta> {
         })?;
         let value_len =
             usize::from(u16::from_le_bytes(*c.take::<2>("wallet meta value length")?));
-        let value = c.take_slice(value_len, "wallet meta value")?.to_vec();
+        // Copied out of the decrypted body into a buffer that is overwritten
+        // when it drops, as the body is.
+        let value = Zeroizing::new(c.take_slice(value_len, "wallet meta value")?.to_vec());
         // Last-wins: a repeated name resolves to the entry read last.
-        meta.insert(name.to_owned(), value);
+        meta.insert(name, value);
     }
     if !c.rest.is_empty() {
         return Err(Error::Corrupt {
@@ -1400,12 +1477,12 @@ mod tests {
     /// `m_cost = 8` and expects `WrongPassword`; with `CHEAP_FOR_TESTS`
     /// (`m_cost_kib` 8) that write would change nothing.
     fn seal_at(records: &[RecordRef<'_>], generation: u64) -> Zeroizing<Vec<u8>> {
-        seal_meta_at(records, generation, &BTreeMap::new())
+        seal_meta_at(records, generation, &WalletMeta::default())
     }
 
     /// [`seal_at`] with a wallet-meta map, so the meta section's known-answer
     /// tests reach the encoder directly.
-    fn seal_meta_at(records: &[RecordRef<'_>], generation: u64, meta: &BTreeMap<String, Vec<u8>>) -> Zeroizing<Vec<u8>> {
+    fn seal_meta_at(records: &[RecordRef<'_>], generation: u64, meta: &WalletMeta) -> Zeroizing<Vec<u8>> {
         let nonce = KAT_NONCE;
         encode(
             records,
@@ -2648,7 +2725,7 @@ mod tests {
                     pending,
                     settled,
                 }];
-                let err = encode(&bad, 3, None, &BTreeMap::new(), Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
+                let err = encode(&bad, 3, None, &WalletMeta::default(), Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
                 assert!(
                     matches!(
                         err,
@@ -2712,7 +2789,7 @@ mod tests {
                 settled,
             }]
         };
-        let err = encode(&record(Some(block), Some(block)), 3, None, &BTreeMap::new(), Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
+        let err = encode(&record(Some(block), Some(block)), 3, None, &WalletMeta::default(), Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
         assert!(
             matches!(
                 err,
@@ -2727,7 +2804,7 @@ mod tests {
         );
         // Controls: either half alone seals and reads back.
         for (what, pending, settled) in [("open", Some(block), None), ("settled", None, Some(block))] {
-            let image = encode(&record(pending, settled), 3, None, &BTreeMap::new(), Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE)
+            let image = encode(&record(pending, settled), 3, None, &WalletMeta::default(), Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE)
                 .unwrap_or_else(|e| panic!("the {what} half alone did not seal: {e}"));
             let parsed = parse_with_key(&image, test_key()).unwrap_or_else(|e| panic!("the {what} half alone did not parse: {e}"));
             let slot = parsed.slots.get(tag).expect("in the parsed state");
@@ -2757,7 +2834,7 @@ mod tests {
             })
             .collect();
         assert_eq!(records.len(), MAX_ACCOUNTS + 1, "premise: one record more than the cap");
-        let err = encode(&records, 1, None, &BTreeMap::new(), Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
+        let err = encode(&records, 1, None, &WalletMeta::default(), Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
         assert_eq!(
             err,
             Some(Error::Range {
@@ -2774,11 +2851,12 @@ mod tests {
     // ---- The wallet-scoped metadata section ------------------------------
 
     /// A meta map from pairs, for tests that build one in memory.
-    fn meta_map(pairs: &[(&str, &[u8])]) -> BTreeMap<String, Vec<u8>> {
-        pairs
-            .iter()
-            .map(|(name, value)| ((*name).to_owned(), (*value).to_vec()))
-            .collect()
+    fn meta_map(pairs: &[(&str, &[u8])]) -> WalletMeta {
+        let mut meta = WalletMeta::default();
+        for (name, value) in pairs {
+            meta.insert(name, Zeroizing::new(value.to_vec()));
+        }
+        meta
     }
 
     /// A hand-assembled wallet-meta section, independent of the encoder:
@@ -2970,9 +3048,7 @@ mod tests {
         assert_eq!(&roundtripped[base.len()..], &section[..], "the reseal did not produce the appended section");
 
         let parsed = parse_with_key(&image, test_key()).expect("a duplicated name must not strand the store");
-        let mut want: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-        want.insert("dup".into(), b"second".to_vec());
-        want.insert("solo".into(), b"s".to_vec());
+        let want = meta_map(&[("dup", b"second"), ("solo", b"s")]);
         assert_eq!(parsed.meta, want, "the last entry for a name must win");
 
         // The canonical rewrite emits one sorted entry per name.
@@ -3033,7 +3109,7 @@ mod tests {
             p.extend_from_slice(&section);
         });
         let parsed = parse_with_key(&at_cap, test_key()).expect("a section of exactly the cap must parse");
-        assert_eq!(parsed.meta.get("k").map(Vec::len), Some(65530));
+        assert_eq!(parsed.meta.get("k").map(<[u8]>::len), Some(65530));
         let rewritten = plaintext_of(&seal_meta_at(&refs, 1, &parsed.meta));
         assert_eq!(&rewritten[base.len()..], &section[..], "the at-cap section did not re-encode identically");
         println!("  meta cap: 65542 and 65538 refused as Range in each direction; exactly 65536 admitted");
@@ -3122,5 +3198,17 @@ mod tests {
             }),
             "the trailing-bytes refusal does not name the offset where parsing stopped"
         );
+    }
+
+    /// The metadata map's `Debug` counts its entries and prints no name and
+    /// no value: what a consumer keeps there may be private, and a `Debug`
+    /// rendering is how text reaches a log.
+    #[test]
+    fn debug_never_reveals_wallet_metadata() {
+        let meta = meta_map(&[("app.example.labels", b"private label"), ("other.consumer.key", b"\x00\x01\xff")]);
+        let shown = format!("{meta:?}");
+        assert_eq!(shown, "WalletMeta { entries: 2 }", "the metadata's Debug rendering moved");
+        assert!(!shown.contains("app.example") && !shown.contains("other.consumer"), "Debug printed a name: {shown}");
+        assert!(!shown.contains("private label"), "Debug printed a value: {shown}");
     }
 }

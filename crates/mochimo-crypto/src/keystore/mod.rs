@@ -261,9 +261,10 @@ fn marks_in(meta: &WalletMeta) -> Result<BTreeSet<Tag>> {
     Ok(tags)
 }
 
-/// The awaiting-balance mark's value for `tags`: each tag, ascending.
-fn mark_value(tags: &BTreeSet<Tag>) -> Vec<u8> {
-    tags.iter().flat_map(|t| t.iter().copied()).collect()
+/// The awaiting-balance mark's value for `tags`: each tag, ascending. Held
+/// in the buffer every metadata value is held in, though a tag is public.
+fn mark_value(tags: &BTreeSet<Tag>) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(tags.iter().flat_map(|t| t.iter().copied()).collect())
 }
 
 /// Evidence that the commit's durable steps completed: on Unix all four,
@@ -328,7 +329,9 @@ pub struct Keystore<M: Medium = Disk> {
     master: Option<Secret<SEED_LEN>>,
     /// The wallet-scoped metadata the store holds. Rides the AEAD body, so
     /// it is encrypted by construction, and is carried through every commit.
-    /// Never changed before a commit returns `Ok`.
+    /// Never changed before a commit returns `Ok`. In memory its names and
+    /// values are overwritten as they are replaced, removed or dropped
+    /// (`format::WalletMeta`).
     meta: format::WalletMeta,
     /// The store key and its derivation inputs. Derived once at open, because
     /// Argon2id costs about seventy milliseconds per derivation.
@@ -602,7 +605,7 @@ impl<M: Medium> Keystore<M> {
                 slots: BTreeMap::new(),
             },
             master: None,
-            meta: BTreeMap::new(),
+            meta: WalletMeta::default(),
             crypto: StoreCrypto {
                 key,
                 kdf,
@@ -1257,7 +1260,7 @@ impl<M: Medium> Keystore<M> {
         let marked = tags.len();
         tags.insert(tag);
         let mut meta = self.meta.clone();
-        meta.insert(AWAITING_MARK.to_owned(), mark_value(&tags));
+        meta.insert(AWAITING_MARK, mark_value(&tags));
         match format::meta_section_len(&meta) {
             Some(len) if len <= format::MAX_META_SECTION => Ok(meta),
             _ => Err(Error::AwaitingMarkFull { marked }),
@@ -1311,7 +1314,7 @@ impl<M: Medium> Keystore<M> {
         if tags.is_empty() {
             meta.remove(AWAITING_MARK);
         } else {
-            meta.insert(AWAITING_MARK.to_owned(), mark_value(&tags));
+            meta.insert(AWAITING_MARK, mark_value(&tags));
         }
         let sealed = self.live().and_then(|(generation, slots)| {
             let next_gen = generation.checked_add(1).ok_or(Error::Range {
@@ -1580,6 +1583,10 @@ impl<M: Medium> Keystore<M> {
     /// name is removed again ([`Keystore::remove_wallet_meta`]).
     /// [`Keystore::upgraded_from`] reports the crossing.
     ///
+    /// The store keeps its own copy of `name` and `value`, overwritten when
+    /// it is replaced or removed and when the handle drops, as the decrypted
+    /// store body is; the caller's `value` stays the caller's to scrub.
+    ///
     /// # Errors
     ///
     /// [`Error::Range`] for a name outside the rule, naming the length or
@@ -1593,7 +1600,7 @@ impl<M: Medium> Keystore<M> {
         // The prospective map is sealed, never the live one: memory is
         // never changed before a commit returns `Ok`.
         let mut meta = self.meta.clone();
-        meta.insert(name.to_owned(), value.to_vec());
+        meta.insert(name, Zeroizing::new(value.to_vec()));
         let next_gen = generation.checked_add(1).ok_or(Error::Range {
             what: "keystore generation",
             min: 0,
@@ -1656,7 +1663,7 @@ impl<M: Medium> Keystore<M> {
     /// refused.
     pub fn wallet_meta_value(&self, name: &str) -> Result<Option<&[u8]>> {
         self.live()?;
-        Ok(self.meta.get(name).map(Vec::as_slice))
+        Ok(self.meta.get(name))
     }
 
     /// Consume the handle into its records: the only path by which key
