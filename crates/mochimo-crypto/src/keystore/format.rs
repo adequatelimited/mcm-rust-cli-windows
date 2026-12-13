@@ -2447,16 +2447,23 @@ mod tests {
     /// * `image_len(MAX_ACCOUNTS) + MAX_META_SECTION == MAX_IMAGE_LEN`: the
     ///   hand-written sum and the formula agree, including `BODY_HEADER_LEN`
     ///   and the meta cap.
-    /// * `image_len(MAX_ACCOUNTS + 1) > image_len(MAX_ACCOUNTS)`: one record
-    ///   more than the account cap is refused by the count check
-    ///   (`Range` naming `keystore account count`), which runs over
-    ///   authenticated bytes after the gate; the gate itself admits the
-    ///   account cap's image plus a full meta section, which is what a v5
-    ///   writer may produce.
+    /// * `image_len(MAX_ACCOUNTS + 1) <= MAX_IMAGE_LEN`: the gate admits the
+    ///   account cap's image plus a full meta section, which is what a
+    ///   version-5 writer may produce, so it also admits one record more than
+    ///   the cap, and the length gate is not what refuses that.
+    /// * The count check is: the good image re-sealed with its count word one
+    ///   past the cap is refused as `Range` naming `keystore account count`,
+    ///   over authenticated bytes and before the body's length is compared.
+    ///   The encoder's own refusal is
+    ///   `encode_refuses_one_record_more_than_the_account_cap`.
     /// * `read_header` lets a zeroed buffer of exactly `MAX_IMAGE_LEN` bytes
     ///   past its length gate (it then fails at the magic) and refuses one
     ///   byte more as `Range` naming both bounds.
     /// * `image_len(0) == MIN_IMAGE_LEN`.
+    ///
+    /// Not covered: an image actually holding `MAX_ACCOUNTS + 1` records
+    /// (about 12.8 MB) is never built; the count word alone reaches the
+    /// check, which runs before the records are read.
     #[test]
     fn max_image_len_is_the_cap_image_and_one_record_more_is_refused() {
         assert_eq!(
@@ -2471,9 +2478,25 @@ mod tests {
         let one_more =
             image_len(MAX_ACCOUNTS + 1).expect("one record past the cap does not overflow usize");
         assert!(
-            one_more > image_len(MAX_ACCOUNTS).expect("the cap's own image"),
-            "one record more than the account cap ({one_more} bytes) is not longer than the \
-             cap's own image; the count check could no longer be the only thing refusing it"
+            one_more <= MAX_IMAGE_LEN,
+            "one record more than the account cap ({one_more} bytes) is now refused by the length \
+             gate ({MAX_IMAGE_LEN}): the meta allowance in MAX_IMAGE_LEN shrank, so this test no \
+             longer states what refuses it"
+        );
+        // So the count check is what refuses it: the good image re-sealed
+        // with its count word one past the cap.
+        let past_cap = u32::try_from(MAX_ACCOUNTS + 1).unwrap_or(u32::MAX);
+        let over_count = reseal(good_image(), |p| p[8..12].copy_from_slice(&past_cap.to_le_bytes()));
+        assert_eq!(
+            parse_with_key(&over_count, test_key()).err(),
+            Some(Error::Range {
+                what: "keystore account count",
+                min: 0,
+                max: MAX_ACCOUNTS as u64,
+                got: u64::from(past_cap),
+            }),
+            "an authenticated image whose count is one past the account cap was not refused by \
+             the count check: with the gate admitting it, nothing else does"
         );
         assert_eq!(
             image_len(0),
@@ -2504,8 +2527,9 @@ mod tests {
         );
         println!(
             "  image cap: image_len({MAX_ACCOUNTS}) + {MAX_META_SECTION} == MAX_IMAGE_LEN == \
-             {MAX_IMAGE_LEN}; one record more is {one_more} and refused by the count check; the \
-             gate admits exactly the cap; image_len(0) == MIN_IMAGE_LEN == {MIN_IMAGE_LEN}"
+             {MAX_IMAGE_LEN}; one record more is {one_more}, within the gate, and an image whose \
+             count says so is refused by the count check; the gate admits exactly the cap; \
+             image_len(0) == MIN_IMAGE_LEN == {MIN_IMAGE_LEN}"
         );
     }
 
@@ -2708,6 +2732,41 @@ mod tests {
             assert_eq!((slot.pending, slot.settled), (pending, settled), "the {what} half did not round-trip");
         }
         println!("  encode: both blocks in one record refused before sealing; each half alone round-trips");
+    }
+
+    /// `encode` refuses one record more than the account cap as `Range`
+    /// naming `keystore account count`, before it reads any record: the
+    /// encoder's half of the count check whose parser half
+    /// `max_image_len_is_the_cap_image_and_one_record_more_is_refused` drives.
+    ///
+    /// Not under Miri: it builds 65,537 record references, which the
+    /// interpreter is slow over, and its account's WOTS+ key generation.
+    #[cfg(not(miri))]
+    #[test]
+    fn encode_refuses_one_record_more_than_the_account_cap() {
+        let (tag, account) = one_account();
+        let records: Vec<RecordRef<'_>> = (0..=MAX_ACCOUNTS)
+            .map(|_| RecordRef {
+                tag: *tag,
+                account,
+                wots_index: account.wots_index(),
+                pending: None,
+                settled: None,
+            })
+            .collect();
+        assert_eq!(records.len(), MAX_ACCOUNTS + 1, "premise: one record more than the cap");
+        let err = encode(&records, 1, None, &BTreeMap::new(), Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
+        assert_eq!(
+            err,
+            Some(Error::Range {
+                what: "keystore account count",
+                min: 0,
+                max: MAX_ACCOUNTS as u64,
+                got: (MAX_ACCOUNTS + 1) as u64,
+            }),
+            "encode did not refuse one record more than the account cap by its count"
+        );
+        println!("  account cap at encode: {} records refused as Range naming the count", records.len());
     }
 
     // ---- The wallet-scoped metadata section ------------------------------

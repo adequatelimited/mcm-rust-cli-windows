@@ -505,6 +505,79 @@ fn a_mid_session_meta_write_is_a_local_commit_that_leaves_the_session_usable() {
     println!("  meta mirrors: mid-session write and remove are local commits; the accounts view and reconciliation are untouched");
 }
 
+/// Metadata writes through an open session beside a spend in flight keep
+/// the reservation, the settle and the value.
+///
+/// A spend is reserved and signed; a name is stored while the reservation
+/// is open; the settle that lands it moves the block to the retained slot.
+/// The store is reopened from disk there, so the settle's own commit is
+/// what must have carried the name. A second session then overwrites the
+/// name beside the retained block. Each write leaves the other's state as
+/// it was, in memory and after each reopen, and the store ends holding the
+/// last value, the retained block with the plan's figures and the advanced
+/// position, at version 5.
+#[test]
+fn metadata_writes_beside_a_spend_keep_the_reservation_the_settle_and_the_value() {
+    const NAME: &str = "app.example.labels";
+    let (dir, ks) = store("meta-beside-spend");
+    let m = master();
+    let chain = Chain::new(&[(TAG, ChainState::At(addr_at(0), 5_000_000))]);
+    let mut w = Wallet::open(ks, MeshClient::new(chain), Some(&m)).unwrap_or_else(|e| panic!("{e}"));
+    let dsts = vec![Destination {
+        tag: [0x6b; ADDR_TAG_LEN],
+        reference: [0; 16],
+        amount: 1_000_000,
+    }];
+    let plan = w.plan(&TAG, &access(&m), dsts, MFEE, 0).unwrap_or_else(|e| panic!("plan: {e}"));
+    let _signed = w.reserve_and_sign(&plan, access(&m)).unwrap_or_else(|e| panic!("reserve_and_sign: {e}"));
+    let view = |ks: &Keystore| ks.view(&TAG).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+    let reserved = view(w.store()).pending;
+    assert_eq!(
+        reserved.map(|p| (p.spent_index, p.figures)),
+        Some((WotsIndex::ZERO, Some(plan.figures()))),
+        "premise: the reservation is open at 0 with the plan's figures"
+    );
+
+    // A name stored while the reservation is open.
+    let _durable = w.set_wallet_meta(NAME, b"v1").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(view(w.store()).pending, reserved, "the metadata write moved the open reservation");
+
+    // The settle that lands it: its commit carries the name to disk.
+    w.client().transport().set(TAG, ChainState::At(addr_at(1), 4_000_000));
+    assert!(matches!(
+        w.settle_if_landed(&TAG, &access(&m)).unwrap_or_else(|e| panic!("{e}")),
+        Settlement::Settled { .. }
+    ));
+    let (store, _client) = w.into_parts();
+    drop(store);
+    let ks = reopen("meta beside spend, settled", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.wallet_meta_value(NAME).unwrap_or_else(|e| panic!("{e}")),
+        Some(&b"v1"[..]),
+        "the settle's commit dropped the metadata"
+    );
+    let settled = view(&ks);
+    assert_eq!(
+        (settled.wots_index, settled.pending, settled.settled),
+        (pos(1), None, reserved),
+        "disk: the settle did not retain the reserved block"
+    );
+
+    // A second session overwrites the name beside the retained block.
+    let chain = Chain::new(&[(TAG, ChainState::At(addr_at(1), 4_000_000))]);
+    let mut w = Wallet::open(ks, MeshClient::new(chain), Some(&m)).unwrap_or_else(|e| panic!("{e}"));
+    let _durable = w.set_wallet_meta(NAME, b"v2").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(view(w.store()).settled, reserved, "the metadata write dropped the retained block");
+    let (store, _client) = w.into_parts();
+    drop(store);
+    let ks = reopen("meta beside spend, overwritten", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ks.wallet_meta_value(NAME).unwrap_or_else(|e| panic!("{e}")), Some(&b"v2"[..]));
+    let v = view(&ks);
+    assert_eq!((v.wots_index, v.pending, v.settled), (pos(1), None, reserved), "disk: the spend's state");
+    assert_eq!(ks.format_version(), 5, "a store holding a name is not version 5 on disk");
+    println!("  metadata beside a spend: reserve, name, settle (reopened), name again -- the block, the settle and the value all survive");
+}
+
 /// Every refusal path the constructor has, each by its own variant. Four go
 /// through `Wallet::open`; the unlocatable-address case goes through the
 /// reconciler `open` calls, at a small ceiling.

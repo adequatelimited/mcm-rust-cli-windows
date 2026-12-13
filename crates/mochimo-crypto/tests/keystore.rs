@@ -722,6 +722,134 @@ fn wallet_meta_round_trips_through_commits_and_refuses_out_of_policy_names() {
     );
 }
 
+/// After one commit through `ks`, the value under `name` reads back from the
+/// live handle and, after a reopen, from disk, and the image on disk is
+/// version 5. Returns the reopened handle for the next step.
+fn meta_read_back(ks: Keystore, dir: &ScratchDir, name: &str, value: &[u8], step: &str) -> Keystore {
+    assert_eq!(
+        ks.wallet_meta_value(name).unwrap_or_else(|e| panic!("{e}")),
+        Some(value),
+        "{step}: the metadata is gone from the live handle"
+    );
+    assert_eq!(ks.format_version(), VERSION, "{step}: the handle does not report version 5 for a store holding a name");
+    drop(ks);
+    let ks = reopen(step, dir.path()).result.unwrap_or_else(|e| panic!("{step}: reopen: {e}"));
+    assert_eq!(
+        ks.wallet_meta_value(name).unwrap_or_else(|e| panic!("{e}")),
+        Some(value),
+        "{step}: the commit sealed the image without the metadata; every consumer's names are \
+         erased by this write path"
+    );
+    let image = dir.snapshot_bytes();
+    assert_eq!(u16::from_le_bytes([image[8], image[9]]), VERSION, "{step}: the image on disk is not version 5");
+    ks
+}
+
+/// Wallet metadata survives every commit that is not a metadata write.
+///
+/// Every commit rewrites the whole image, so each write path must carry the
+/// map. A name is stored in a fresh store, then `adopt_master`, `add`, a
+/// reservation (`persist_advance`), its settle (`persist_settled`), an
+/// acknowledged advance (`persist_advance_to`) and an acknowledged rollback
+/// (`persist_rollback_to`) each commit in turn. After each the value reads
+/// back from the live handle and from disk, and the image stays version 5:
+/// a write path that sealed an empty map would erase every consumer's
+/// metadata and, with it, return the store to version 4.
+#[test]
+fn wallet_metadata_survives_every_commit_that_is_not_a_metadata_write() {
+    const NAME: &str = "app.example.labels";
+    const VALUE: &[u8] = br#"{"1":"Savings"}"#;
+    let dir = ScratchDir::new("meta-survives");
+    let mut ks = keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+    let _durable = ks.set_wallet_meta(NAME, VALUE).unwrap_or_else(|e| panic!("{e}"));
+    let mut ks = meta_read_back(ks, &dir, NAME, VALUE, "set_wallet_meta");
+
+    let _durable = ks.adopt_master(&Secret::new(IMPORTED_MASTER)).unwrap_or_else(|e| panic!("{e}"));
+    let mut ks = meta_read_back(ks, &dir, NAME, VALUE, "adopt_master");
+    ks.add(derived_account_0_of_the_imported_master()).unwrap_or_else(|e| panic!("{e}"));
+    let mut ks = meta_read_back(ks, &dir, NAME, VALUE, "add");
+    let _receipt = ks.persist_advance(&IMPORTED_TAG, &DIGEST, FIGURES).unwrap_or_else(|e| panic!("{e}"));
+    let mut ks = meta_read_back(ks, &dir, NAME, VALUE, "persist_advance");
+    ks.persist_settled(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}"));
+    let mut ks = meta_read_back(ks, &dir, NAME, VALUE, "persist_settled");
+    let _receipt = ks.persist_advance_to(&IMPORTED_TAG, pos(4)).unwrap_or_else(|e| panic!("{e}"));
+    let mut ks = meta_read_back(ks, &dir, NAME, VALUE, "persist_advance_to");
+    let _index = ks.persist_rollback_to(&IMPORTED_TAG, pos(2)).unwrap_or_else(|e| panic!("{e}"));
+    let ks = meta_read_back(ks, &dir, NAME, VALUE, "persist_rollback_to");
+    assert_eq!(ks.generation().unwrap_or_else(|e| panic!("{e}")), 7, "create and seven commits");
+    println!(
+        "  metadata carried: adopt_master, add, a reservation, its settle, an advance and a rollback \
+         each kept the value, in memory and on disk, under version {VERSION}"
+    );
+}
+
+/// A metadata commit beside an open reservation and a retained settle keeps
+/// both.
+///
+/// The imported account holds a settled block (reserved at 0, settled); the
+/// derived one holds an open reservation at 0. A name stored (the crossing
+/// to version 5), the same name overwritten, and the last name removed
+/// (back to version 4) each commit the whole image, and after each the two
+/// blocks and both positions read back unchanged, in memory and after a
+/// reopen. The settled account can then reserve again, and the reserved
+/// one can settle, so neither block was turned into the other.
+#[test]
+fn a_metadata_commit_keeps_an_open_reservation_and_a_retained_settle() {
+    const NAME: &str = "app.example.labels";
+    const DIGEST_2: [u8; 32] = [0xD2; 32];
+    let settled = Pending { spent_index: WotsIndex::ZERO, digest: DIGEST, figures: Some(FIGURES) };
+    let open = Pending { spent_index: WotsIndex::ZERO, digest: DIGEST_2, figures: Some(FIGURES) };
+    let dir = ScratchDir::new("meta-beside-blocks");
+    let mut ks = keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+    ks.add(imported_account()).unwrap_or_else(|e| panic!("{e}"));
+    ks.add(derived_account()).unwrap_or_else(|e| panic!("{e}"));
+    let _receipt = ks.persist_advance(&IMPORTED_TAG, &DIGEST, FIGURES).unwrap_or_else(|e| panic!("{e}"));
+    ks.persist_settled(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}"));
+    let _receipt = ks.persist_advance(&DERIVED_TAG, &DIGEST_2, FIGURES).unwrap_or_else(|e| panic!("{e}"));
+    let blocks = |ks: &Keystore, step: &str| {
+        let view = |tag: &[u8; 20]| ks.view(tag).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("{step}: an account vanished"));
+        let (imported, derived) = (view(&IMPORTED_TAG), view(&DERIVED_TAG));
+        assert_eq!(
+            (imported.wots_index, imported.pending, imported.settled),
+            (pos(1), None, Some(settled)),
+            "{step}: the retained settle did not ride the metadata commit"
+        );
+        assert_eq!(
+            (derived.wots_index, derived.pending, derived.settled),
+            (pos(1), Some(open), None),
+            "{step}: the open reservation did not ride the metadata commit"
+        );
+    };
+    blocks(&ks, "before any metadata");
+    let steps: [(&str, Option<&[u8]>, u16); 3] = [
+        ("the first name", Some(b"x"), VERSION),
+        ("an overwrite", Some(b"y"), VERSION),
+        ("the last name removed", None, V4_VERSION),
+    ];
+    for (step, value, version) in steps {
+        match value {
+            Some(value) => drop(ks.set_wallet_meta(NAME, value).unwrap_or_else(|e| panic!("{step}: {e}"))),
+            None => ks.remove_wallet_meta(NAME).unwrap_or_else(|e| panic!("{step}: {e}")),
+        }
+        blocks(&ks, &format!("{step}, memory"));
+        assert_eq!(ks.format_version(), version, "{step}: the version the commit wrote");
+        drop(ks);
+        ks = reopen(step, dir.path()).result.unwrap_or_else(|e| panic!("{step}: reopen: {e}"));
+        blocks(&ks, &format!("{step}, disk"));
+        assert_eq!(ks.wallet_meta_value(NAME).unwrap_or_else(|e| panic!("{e}")), value, "{step}: the value on disk");
+    }
+    // Each block is still what it was: the settled account reserves again,
+    // and the open reservation settles.
+    let _receipt = ks
+        .persist_advance(&IMPORTED_TAG, &DIGEST_2, FIGURES)
+        .unwrap_or_else(|e| panic!("the retained settle blocked the next reservation after the metadata commits: {e}"));
+    ks.persist_settled(&DERIVED_TAG).unwrap_or_else(|e| panic!("the open reservation did not settle after the metadata commits: {e}"));
+    println!(
+        "  metadata beside blocks: an open reservation and a retained settle ride the first name, an \
+         overwrite and the last name's removal, in memory and on disk"
+    );
+}
+
 /// The captured version-4 store stays version 4 through an ordinary commit,
 /// becomes version 5 with its first metadata name, and is version 4 again
 /// once its last name is removed.
