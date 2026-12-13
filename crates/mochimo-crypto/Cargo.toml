@@ -118,11 +118,14 @@ base64 = { version = "0.22", default-features = false, features = ["alloc"], opt
 # used because it adds COM support and a second crate family for calls that are
 # plain C functions.
 #
-# Version 0.61 is already in `Cargo.lock` (through `trybuild`'s `termcolor` and
-# `winapi-util`), so this dependency adds no crate to the lockfile and no
-# licence to the `deny.toml` check (MIT OR Apache-2.0). It does add 0.61 and
-# `windows-link` to every Windows wallet build. On aarch64 Windows, `ring` also
-# uses 0.52, so that binary links both versions.
+# This dependency is the only one in `Cargo.lock` on version 0.61. Every other
+# crate there that uses `windows-sys` resolves to 0.52: `ring` under
+# `mesh-https`, `winapi-util` through `trybuild`'s `termcolor` (a test
+# dependency), and `rustix` and `errno`, which only Unix builds use. So it adds
+# 0.61 and `windows-link` to the lockfile and to every Windows wallet build,
+# under the licence 0.52 already brings to the `deny.toml` check (MIT OR
+# Apache-2.0). The Windows test build links both versions, and so does the
+# aarch64 Windows binary, through `ring`.
 #
 # Features, one per imported module:
 #
