@@ -611,7 +611,11 @@ fn outcome(outcome: &Outcome) -> Report {
             text: format!("{refusal}{}", super::next_steps(&refusal.diverged)),
             code: Code::StartupRefused,
         },
-        Outcome::ValidatorSent { shipped, entitlement } => validator_sent(shipped, entitlement.as_ref()),
+        Outcome::ValidatorSent {
+            shipped,
+            entitlement,
+            upgraded,
+        } => validator_sent(shipped, entitlement.as_ref(), *upgraded),
         Outcome::ValidatorResigned { shipped } => validator_resigned(shipped),
         Outcome::ImportNeedsTheTerminal => Report::refused(
             "import reads the SDK master seed from the terminal, and this caller gave none. \
@@ -623,7 +627,8 @@ fn outcome(outcome: &Outcome) -> Report {
             found,
             held_at,
             cleared,
-        } => imported(*account, found, held_at.as_ref(), *cleared),
+            upgraded,
+        } => imported(*account, found, held_at.as_ref(), *cleared, *upgraded),
         Outcome::ImportRefused { account, failure } => Report::refused(format!(
             "import of SDK account {account}: {failure}\n  Nothing was written to the store."
         )),
@@ -634,13 +639,18 @@ fn outcome(outcome: &Outcome) -> Report {
             found,
             held_at,
             cleared,
-        } => extension_imported(*account_index, *recorded, found, held_at.as_ref(), *cleared),
+            upgraded,
+        } => extension_imported(*account_index, *recorded, found, held_at.as_ref(), *cleared, *upgraded),
         Outcome::ExtensionImportRefused { tag, failure } => Report::refused(format!(
             "import of the export's account for 0x{}: {failure}\n  Nothing was written to the store, \
              and nothing the export decrypted to was written anywhere.",
             hex_bytes(tag)
         )),
-        Outcome::StakingSent { shipped, context } => staking_sent(shipped, context),
+        Outcome::StakingSent {
+            shipped,
+            context,
+            upgraded,
+        } => staking_sent(shipped, context, *upgraded),
         Outcome::StakingRefused { tag, refusal } => staking_refused(tag, refusal),
         Outcome::StakeInfo(page) => stake_info(page),
         Outcome::HandledBeforeTheWallet => {
@@ -921,7 +931,11 @@ fn entitlement_line(e: &crate::entitlement::Entitlement) -> String {
     }
 }
 
-fn validator_sent(s: &ValidatorShipped, entitlement: Option<&crate::entitlement::Entitlement>) -> Report {
+fn validator_sent(
+    s: &ValidatorShipped,
+    entitlement: Option<&crate::entitlement::Entitlement>,
+    upgraded: Upgraded,
+) -> Report {
     let settle_arg = match destination(&s.source) {
         Ok(d) => d,
         Err(e) => return cannot_render(&s.source, &e),
@@ -940,6 +954,7 @@ fn validator_sent(s: &ValidatorShipped, entitlement: Option<&crate::entitlement:
         "For a validator transaction `--resign` is the recovery: the same verb with the same \
          parameters and `--resign` reproduces these bytes and writes them again.\n",
     );
+    page.push_str(&upgrade(upgraded));
     let code = validator_tail(&mut page, s, &settle_arg, super::SEND_REFUSAL);
     Report { text: page, code }
 }
@@ -987,6 +1002,7 @@ fn imported(
     found: &crate::recon::RestoredAccount,
     held_at: Option<&crate::account::WotsIndex>,
     cleared: bool,
+    upgraded: Upgraded,
 ) -> Report {
     let dest = match destination(&found.tag) {
         Ok(d) => d,
@@ -1007,10 +1023,11 @@ fn imported(
         "imported SDK account {account}\n  destination  {dest}\n  index    {} (from the chain, \
          never assumed; index 0 is the implicit key, tag and hash equal)\n  address  {}\n  balance  \
          {} nanoMCM\n  {what}\n\nThe store keeps the SDK account seed, not the master seed you \
-         typed: the master is in no file this program writes.",
+         typed: the master is in no file this program writes.{}",
         found.index.get(),
         hex_bytes(&found.address),
-        found.balance
+        found.balance,
+        upgrade(upgraded)
     ))
 }
 
@@ -1020,6 +1037,7 @@ fn extension_imported(
     found: &crate::recon::RestoredAccount,
     held_at: Option<&crate::account::WotsIndex>,
     cleared: bool,
+    upgraded: Upgraded,
 ) -> Report {
     let dest = match destination(&found.tag) {
         Ok(d) => d,
@@ -1052,10 +1070,11 @@ fn extension_imported(
          this tag, its account seed regenerates its first address and that address hashes to the \
          tag, and the export's master seed at index {account_index} derives the same seed and tag. \
          The store keeps the account seed and the first key's public parts, encrypted; the master \
-         seed and the decrypted export were held in memory only.",
+         seed and the decrypted export were held in memory only.{}",
         found.index.get(),
         hex_bytes(&found.address),
-        found.balance
+        found.balance,
+        upgrade(upgraded)
     ))
 }
 
@@ -1283,7 +1302,7 @@ does not disclose them -- and a staking transaction from such a tag is included 
 and binds nothing. A tag bound as a validator's delegate must not sign \
 anything with this wallet: the node refuses it after the key has signed.";
 
-fn staking_sent(s: &StakingShipped, c: &StakingContext) -> Report {
+fn staking_sent(s: &StakingShipped, c: &StakingContext, upgraded: Upgraded) -> Report {
     let settle_arg = match destination(&s.source) {
         Ok(d) => d,
         Err(e) => return cannot_render(&s.source, &e),
@@ -1307,6 +1326,7 @@ fn staking_sent(s: &StakingShipped, c: &StakingContext) -> Report {
         "For a staking transaction `--resign` is the recovery: the same verb with the same parameters \
          and `--resign` reproduces these bytes and writes them again.\n",
     );
+    page.push_str(&upgrade(upgraded));
     let code = match &s.submitted {
         Ok(id) => {
             page.push_str(&super::submitted_block(id, &settle_arg));

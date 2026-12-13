@@ -415,6 +415,7 @@ pub fn run_import<M: Medium, T: Transport>(
             found: r.found,
             held_at: r.held_at,
             cleared: r.cleared,
+            upgraded: upgraded(&store),
         },
         Err(failure) => Outcome::ImportRefused { account, failure },
     };
@@ -439,6 +440,7 @@ pub fn run_import_extension<M: Medium, T: Transport>(
             found: r.restored.found,
             held_at: r.restored.held_at,
             cleared: r.restored.cleared,
+            upgraded: upgraded(&store),
         },
         Err(failure) => Outcome::ExtensionImportRefused { tag: *tag, failure },
     };
@@ -538,6 +540,7 @@ fn cmd_validator<M: Medium, T: Transport>(
             submitted,
         },
         entitlement,
+        upgraded: upgraded(w.store()),
     }
 }
 

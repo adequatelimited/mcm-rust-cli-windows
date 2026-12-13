@@ -428,6 +428,7 @@ pub(super) fn resign_dust_proof<M: Medium, T: Transport>(
             stake: None,
             entitlement: None,
         },
+        upgraded: super::upgraded(w.store()),
     })
 }
 
@@ -524,6 +525,7 @@ fn ship<M: Medium, T: Transport>(
             resigned: s.resign,
         },
         context,
+        upgraded: super::upgraded(w.store()),
     }
 }
 

@@ -9333,3 +9333,137 @@ fn delegate_changes_above_the_trigger_are_dust_proof_and_need_no_stake_fields() 
     assert_eq!(r.code, Code::Ok, "{}", r.text);
     assert_says(&r, "clear-delegate (v4.1 dust-proof form)", "clear-delegate above the trigger");
 }
+
+// ---- the version a command's write raises ----------------------------------
+
+/// The crossing note every page of a command that raised a version-3 store
+/// carries, and the builds it names.
+const RAISED_FROM_3: &str = "written in format version 4 by this command (it was version 3 until now)";
+const LEFT_BEHIND_3: &str = "one that reads version 3 and not 4, will no longer open it";
+
+/// The format version of the image a store directory opens to, read from
+/// its header under `password`.
+fn version_on_disk(dir: &ScratchDir, password: &[u8]) -> u16 {
+    let image = dir.snapshot_bytes_under(password);
+    u16::from_le_bytes([image[8], image[9]])
+}
+
+/// Every command whose commit can raise a store's format version names the
+/// crossing on its page, as `add`, `restore`, `settle`, `send` and
+/// `reconcile` do. Over captured version-3 stores: `import --sdk` and
+/// `import --extension-export`, which add an account, and `claim`,
+/// `set-delegate` and `clear-delegate` below the v4.1 trigger and `stake`
+/// above it, which reserve the cold key. Each one's write re-seals the
+/// store as version 4, and its page says so -- whether or not the socket
+/// took the transaction, since the write came first. The same command over
+/// a version-4 store names no crossing.
+#[test]
+fn every_command_that_raises_the_format_version_says_so_on_its_page() {
+    use chain::{Entitled, Staked};
+    use mochimo_crypto::mesh::spend::ValidatorOp;
+    use mochimo_crypto::Secret;
+
+    // 1. The imports, over the version-3 reservation capture, which is
+    //    sealed under the harness's password.
+    const V3_RESERVED: &[u8] = include_bytes!("../testdata/keystore_v3_reserved_snapshot.bin");
+    let reserved_v3 = |name: &str| -> (ScratchDir, Keystore) {
+        let dir = ScratchDir::new(name);
+        drop(keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}")));
+        dir.write_snapshot(V3_RESERVED);
+        let ks = reopen(name, dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(ks.format_version(), 3, "premise: the capture opens as version 3");
+        (dir, ks)
+    };
+    let sdk_master = Secret::new([0x5c; 32]);
+    let seed = mochimo_crypto::derive::sdk_account_seed(&sdk_master, 2);
+    let sdk_tag = mochimo_crypto::derive::sdk_account_tag(&seed);
+    let sdk_chain = || {
+        let at_zero = mochimo_crypto::recon::sdk_address_at(&seed, mochimo_crypto::account::WotsIndex::ZERO);
+        MeshClient::new(Chain::new(&[(sdk_tag, ChainState::At(at_zero, 900))]))
+    };
+    let (dir, ks) = reserved_v3("cli-raise-import-sdk");
+    let r = cli::run_import(ks, sdk_chain(), &sdk_master, 2, None);
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, RAISED_FROM_3, "import --sdk over a version-3 store");
+    assert_says(&r, LEFT_BEHIND_3, "import --sdk over a version-3 store");
+    assert_eq!(version_on_disk(&dir, keystore_harness::TEST_PASSWORD), 4, "import --sdk did not write version 4");
+    let (_dir, ks) = store("cli-raise-import-sdk-v4");
+    let r = cli::run_import(ks, sdk_chain(), &sdk_master, 2, None);
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert!(!r.text.contains("format version"), "import --sdk over a version-4 store named a crossing:\n{}", r.text);
+
+    let ext_master = Secret::new([0x23; 32]);
+    let ext_tag = mochimo_crypto::derive::derive_account_tag(&ext_master, 1);
+    let export = extension_export::export(&ext_master, extension_export::PASSWORD, &[extension_export::record(&ext_master, 1, -1)]);
+    let ext_chain = || {
+        let first = mochimo_crypto::derive::derive_account(&ext_master, 1).first_key().implicit_address();
+        MeshClient::new(Chain::new(&[(ext_tag, ChainState::At(first, 900))]))
+    };
+    let (dir, ks) = reserved_v3("cli-raise-import-ext");
+    let r = cli::run_import_extension(ks, ext_chain(), &export, extension_export::PASSWORD.as_bytes(), &ext_tag, None);
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, RAISED_FROM_3, "import --extension-export over a version-3 store");
+    assert_says(&r, LEFT_BEHIND_3, "import --extension-export over a version-3 store");
+    assert_eq!(version_on_disk(&dir, keystore_harness::TEST_PASSWORD), 4, "import --extension-export did not write version 4");
+    let (_dir, ks) = store("cli-raise-import-ext-v4");
+    let r = cli::run_import_extension(ks, ext_chain(), &export, extension_export::PASSWORD.as_bytes(), &ext_tag, None);
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert!(!r.text.contains("format version"), "import --extension-export over a version-4 store named a crossing:\n{}", r.text);
+
+    // 2. The verbs that reserve a key, over the version-3 capture whose one
+    //    account is at key position 0 with nothing reserved. It is sealed at
+    //    `Kdf::RECOMMENDED` under its own password, and holds account 0 of
+    //    its own master (`tests/keystore.rs` pins all three).
+    const V3_PLAIN: &[u8] = include_bytes!("../testdata/keystore_v3_snapshot.bin");
+    const V3_PASSWORD: &[u8] = b"pinned-store-password-not-for-real-use";
+    let v3_tag = mochimo_crypto::derive::derive_account_tag(&Secret::new([0x7E; 32]), 0);
+    let plain_v3 = |name: &str| -> (ScratchDir, Keystore) {
+        let dir = ScratchDir::new(name);
+        drop(keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}")));
+        dir.write_snapshot(V3_PLAIN);
+        let unlock = mochimo_crypto::keystore::Unlock {
+            password: V3_PASSWORD,
+            nonce_seed: keystore_harness::TEST_NONCE_SEED,
+        };
+        let ks = Keystore::open(dir.path(), &unlock).unwrap_or_else(|e| panic!("{e}"));
+        assert_eq!(ks.format_version(), 3, "premise: the capture opens as version 3");
+        (dir, ks)
+    };
+    // The chain holds the named tag at key position 0, with the entitlement
+    // given: a claim needs some, and a stake is refused beside any. No
+    // submission is accepted: the page is the same either way up to the
+    // socket's answer.
+    let chain_at = |tag: mochimo_crypto::addr::Tag, tip: u64, entitled: u64| {
+        let chain = Chain::new(&[(tag, ChainState::At(mochimo_crypto::addr::from_implicit(&tag), 600 * MCM))]);
+        chain.set_tip(tip);
+        chain.entitles(Entitled::Amount(entitled, tip));
+        chain.stakes(tag, Staked::Nothing { block: tip });
+        MeshClient::new(chain)
+    };
+    let on = |tag: mochimo_crypto::addr::Tag, cmd: Command| match cmd {
+        Command::Validator(mut v) => {
+            v.tag = tag;
+            Command::Validator(v)
+        }
+        other => with(other, |s| s.tag = tag),
+    };
+    let cases = [
+        ("claim", V40_TIP, 21_582, validator(ValidatorOp::Claim { amount: 1_000 }, false, None)),
+        ("set-delegate", V40_TIP, 0, validator(ValidatorOp::SetDelegate { delegate: TO }, false, None)),
+        ("clear-delegate", V40_TIP, 0, validator(ValidatorOp::ClearDelegate, false, None)),
+        ("stake", V41_TIP, 0, stake_cmd(500 * MCM, 0, false)),
+    ];
+    for (name, tip, entitled, cmd) in cases {
+        let (dir, ks) = plain_v3(&format!("cli-raise-{name}"));
+        let r = cli::run(ks, chain_at(v3_tag, tip, entitled), &on(v3_tag, cmd.clone()));
+        assert_says(&r, "RETRY ARTIFACT", &format!("{name} over a version-3 store signed"));
+        assert_says(&r, RAISED_FROM_3, &format!("{name} over a version-3 store"));
+        assert_says(&r, LEFT_BEHIND_3, &format!("{name} over a version-3 store"));
+        assert_eq!(version_on_disk(&dir, V3_PASSWORD), 4, "{name} did not write version 4");
+        let (_dir, ks) = store(&format!("cli-raise-{name}-v4"));
+        let r = cli::run(ks, chain_at(TAG, tip, entitled), &cmd);
+        assert_says(&r, "RETRY ARTIFACT", &format!("{name} over a version-4 store signed"));
+        assert!(!r.text.contains("format version"), "{name} over a version-4 store named a crossing:\n{}", r.text);
+    }
+    println!("  crossing notes: import --sdk, import --extension-export, claim, set-delegate, clear-delegate and stake each name the version-3 crossing they make and no other");
+}

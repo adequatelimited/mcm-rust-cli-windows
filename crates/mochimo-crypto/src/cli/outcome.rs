@@ -478,9 +478,12 @@ pub enum Outcome {
     // ---- the validator cold-key verbs ---------------------------------
     /// A validator transaction was reserved, signed and written. `entitlement`
     /// is the figure a claim was compared with, and `None` for the other two.
+    /// `upgraded` is the version the reservation's commit raised the store
+    /// to, when it raised it.
     ValidatorSent {
         shipped: ValidatorShipped,
         entitlement: Option<crate::entitlement::Entitlement>,
+        upgraded: Upgraded,
     },
     /// `--resign` reproduced the reserved validator transaction and wrote it.
     ValidatorResigned { shipped: ValidatorShipped },
@@ -495,6 +498,7 @@ pub enum Outcome {
         held_at: Option<WotsIndex>,
         /// Whether the held account's awaiting-balance mark was cleared.
         cleared: bool,
+        upgraded: Upgraded,
     },
     /// `import` could not place the account.
     ImportRefused { account: u32, failure: RestoreFailure },
@@ -507,6 +511,7 @@ pub enum Outcome {
         held_at: Option<WotsIndex>,
         /// Whether the held account's awaiting-balance mark was cleared.
         cleared: bool,
+        upgraded: Upgraded,
     },
     /// `import --extension-export` could not decrypt, verify or place it.
     ExtensionImportRefused { tag: Tag, failure: RestoreFailure },
@@ -519,10 +524,13 @@ pub enum Outcome {
 
     // ---- the v4.1 staking verbs ---------------------------------------
     /// A dust-proof transaction was reserved, signed and written, or with
-    /// `--resign` reproduced and written.
+    /// `--resign` reproduced and written. `upgraded` is the version the
+    /// reservation's commit raised the store to, when it raised it; a
+    /// reproduction commits nothing.
     StakingSent {
         shipped: StakingShipped,
         context: StakingContext,
+        upgraded: Upgraded,
     },
     /// A staking verb signed nothing, for the reason given.
     StakingRefused { tag: Tag, refusal: StakingRefusal },
