@@ -1703,12 +1703,13 @@ impl<M: Medium> core::fmt::Debug for Keystore<M> {
 mod tests {
     //! Tests for what only this module can reach: `advance_committed` is
     //! private, and every public caller validates its arguments before
-    //! sealing.
-    // Not under Miri: the only test here is skipped under Miri.
+    //! sealing; and the awaiting-balance mark, whose reserved name no public
+    //! write takes, so only a test here can put a malformed one on disk.
+    // Not under Miri: every test here is skipped under Miri.
     #[cfg(not(miri))]
     use super::*;
 
-    // Not under Miri: only used by the test skipped under Miri.
+    // Not under Miri: only used by the tests skipped under Miri.
     #[cfg(not(miri))]
     fn scratch(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -1718,10 +1719,10 @@ mod tests {
         std::env::temp_dir().join(format!("mcm-keystore-unit-{name}-{}-{nanos}", std::process::id()))
     }
 
-    // Not under Miri: only used by the test skipped under Miri.
+    // Not under Miri: only used by the tests skipped under Miri.
     #[cfg(not(miri))]
     const PASSWORD: &[u8] = b"unit-test-password-not-for-use";
-    // Not under Miri: only used by the test skipped under Miri.
+    // Not under Miri: only used by the tests skipped under Miri.
     #[cfg(not(miri))]
     const NONCE_SEED: [u8; NONCE_SEED_LEN] = [4u8; NONCE_SEED_LEN];
 
@@ -1785,5 +1786,126 @@ mod tests {
         assert_eq!(view.wots_index, WotsIndex::ZERO, "the image on disk moved the position");
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A node that answers *account not found* for every tag.
+    #[cfg(not(miri))]
+    struct NothingFound;
+
+    #[cfg(not(miri))]
+    impl crate::mesh::Transport for NothingFound {
+        fn post(&self, _path: &str, _body: &[u8]) -> Result<Vec<u8>> {
+            Ok(br#"{"code":4,"message":"Account not found","retriable":false}"#.to_vec())
+        }
+    }
+
+    /// A store on disk holding account 0 of `master`, stored through `add`'s
+    /// path and so marked, and account 1, unmarked, both at key position 0.
+    /// With `mark` given, the mark's value is replaced by it in memory before
+    /// the commit that adopts the master, so that value is what the disk
+    /// holds: no public write takes the reserved name.
+    #[cfg(not(miri))]
+    fn store_with_mark(name: &str, master: &Secret<SEED_LEN>, mark: Option<&[u8]>) -> std::path::PathBuf {
+        let dir = scratch(name);
+        let init = Init {
+            password: PASSWORD,
+            salt: [3u8; SALT_LEN],
+            nonce_seed: NONCE_SEED,
+            kdf: Kdf::CHEAP_FOR_TESTS,
+        };
+        let mut ks = Keystore::create(&dir, &init).unwrap_or_else(|e| panic!("{e}"));
+        ks.add_awaiting(Account::derive(master, 0)).unwrap_or_else(|e| panic!("{e}"));
+        ks.add(Account::derive(master, 1)).unwrap_or_else(|e| panic!("{e}"));
+        if let Some(value) = mark {
+            ks.meta.insert(AWAITING_MARK, Zeroizing::new(value.to_vec()));
+        }
+        let _durable = ks.adopt_master(master).unwrap_or_else(|e| panic!("{e}"));
+        dir
+    }
+
+    /// The store in `dir`, opened from disk.
+    #[cfg(not(miri))]
+    fn reopened(dir: &std::path::Path) -> Keystore {
+        let unlock = Unlock {
+            password: PASSWORD,
+            nonce_seed: NONCE_SEED,
+        };
+        Keystore::open(dir, &unlock).unwrap_or_else(|e| panic!("reopen: {e}"))
+    }
+
+    /// A malformed awaiting-balance mark names no account. Only a writer
+    /// other than this library leaves one: a value that is not a whole
+    /// number of tags, or whose tags are not strictly ascending. With either
+    /// on disk, a clearing names nothing and writes nothing; `add` refuses
+    /// to extend the mark as `Corrupt`, with nothing written and the handle
+    /// still live; and the marked account answered *account not found* is
+    /// refused as every unmarked account is, so with its unmarked sibling
+    /// the wallet will not start, both accounts `TagUnresolved`, and the
+    /// refused open writes nothing either. Control: the same store with a
+    /// well-formed mark opens, account 0 awaiting balance.
+    ///
+    /// Not under Miri: it writes a real store.
+    #[cfg(not(miri))]
+    #[test]
+    fn a_malformed_awaiting_mark_names_no_account_and_add_refuses_to_extend_it() {
+        let master = Secret::new([7u8; SEED_LEN]);
+        let tag0 = Account::derive(&master, 0).tag();
+        let tag2 = Account::derive(&master, 2).tag();
+        let open_wallet = |dir: &std::path::Path| {
+            crate::wallet::Wallet::open(reopened(dir), crate::mesh::MeshClient::new(NothingFound), Some(&master))
+        };
+
+        let dir = store_with_mark("mark-control", &master, None);
+        let w = open_wallet(&dir).unwrap_or_else(|r| panic!("a store with a well-formed mark did not open: {r}"));
+        assert_eq!(
+            w.awaiting_balance().iter().map(|a| a.tag).collect::<Vec<_>>(),
+            vec![tag0],
+            "the control's marked account is not the one awaiting balance"
+        );
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let tag1 = Account::derive(&master, 1).tag();
+        let (low, high) = if tag0 < tag1 { (tag0, tag1) } else { (tag1, tag0) };
+        let cases: [(&str, Vec<u8>, &str); 2] = [
+            ("short", [&tag0[..], &[0u8][..]].concat(), "awaiting-balance mark is not a whole number of tags"),
+            ("unsorted", [&high[..], &low[..]].concat(), "awaiting-balance mark is not strictly ascending"),
+        ];
+        for (name, bad, why) in cases {
+            let dir = store_with_mark(&format!("mark-{name}"), &master, Some(&bad));
+            let mut ks = reopened(&dir);
+            let on_disk = ks.wallet_meta_value(AWAITING_MARK).unwrap_or_else(|e| panic!("{e}")).map(<[u8]>::to_vec);
+            assert_eq!(on_disk, Some(bad.clone()), "premise: the {name} mark is not what the disk holds");
+            let generation = ks.generation().unwrap_or_else(|e| panic!("{e}"));
+
+            let cleared = ks.clear_awaiting(&[tag0]).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(cleared, Vec::<Tag>::new(), "a clearing over the {name} mark named an account");
+            let refused = ks.add_awaiting(Account::derive(&master, 2)).err();
+            assert!(
+                matches!(&refused, Some(Error::Corrupt { what, .. }) if *what == why),
+                "add over the {name} mark was not refused as {why:?}: {refused:?}"
+            );
+            assert_eq!(ks.generation().unwrap_or_else(|e| panic!("{e}")), generation, "the {name} mark's refusals wrote");
+            assert!(ks.view(&tag2).unwrap_or_else(|e| panic!("{e}")).is_none(), "the refused add stored its record");
+            drop(ks);
+
+            let refusal = match open_wallet(&dir) {
+                Ok(_) => panic!("the wallet opened over the {name} mark: its marked account was held as awaiting"),
+                Err(refusal) => refusal,
+            };
+            assert_eq!(refusal.accounts, 2, "the refusal over the {name} mark does not count both accounts");
+            assert!(
+                refusal.diverged.len() == 2
+                    && refusal.diverged.iter().all(|d| matches!(d, crate::recon::Divergence::TagUnresolved { .. })),
+                "over the {name} mark, the marked account was not refused as an unmarked one: {refusal}"
+            );
+
+            let ks = reopened(&dir);
+            assert_eq!(ks.generation().unwrap_or_else(|e| panic!("{e}")), generation, "the refused open over the {name} mark wrote");
+            let after = ks.wallet_meta_value(AWAITING_MARK).unwrap_or_else(|e| panic!("{e}")).map(<[u8]>::to_vec);
+            assert_eq!(after, Some(bad.clone()), "the {name} mark changed on disk");
+            drop(ks);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

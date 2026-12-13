@@ -1421,7 +1421,23 @@ fn restore_and_import_never_mark_an_account() {
     let imported = mochimo_crypto::cli::restore::import_sdk_account(&mut ks, &client, &sdk, 0, None)
         .unwrap_or_else(|f| panic!("{f}"));
     assert!(imported.held_at.is_none() && !imported.cleared);
-    assert_eq!(ks.tags().unwrap_or_else(|e| panic!("{e}")).len(), 2);
+    let ext_master = Secret::new([0x21; 32]);
+    let export = extension_export::export(&ext_master, extension_export::PASSWORD, &[extension_export::record(&ext_master, 2, -1)]);
+    let ext_tag = derive::derive_account_tag(&ext_master, 2);
+    let first = derive::derive_account(&ext_master, 2).first_key().implicit_address();
+    let client = MeshClient::new(Chain::new(&[(ext_tag, ChainState::At(first, 9))]));
+    let extension = mochimo_crypto::cli::restore::import_extension_account(
+        &mut ks,
+        &client,
+        &export,
+        extension_export::PASSWORD.as_bytes(),
+        &ext_tag,
+        None,
+    )
+    .unwrap_or_else(|f| panic!("{f}"));
+    assert!(extension.restored.held_at.is_none() && !extension.restored.cleared);
+    assert!(ks.view(&ext_tag).unwrap_or_else(|e| panic!("{e}")).is_some(), "the extension import stored nothing");
+    assert_eq!(ks.tags().unwrap_or_else(|e| panic!("{e}")).len(), 3);
     assert!(marked_tags(&ks).is_empty(), "restore or import marked an account");
     assert_eq!(ks.format_version(), 4, "restore or import left version 4");
 }

@@ -7925,18 +7925,25 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/mod.rs",
         "assert_eq!",
-        3,
+        10,
         "inside the #[cfg(test)] unit-test module: the \
          premise generation, the generation a fresh open reads after the \
-         failed application, and the position it reads.",
+         failed application, and the position it reads. The malformed-mark \
+         test adds seven: the control's account awaiting balance, and per \
+         malformed value the premise that it is on disk, the clearing that \
+         names nothing, the generation unmoved by the refusals and by the \
+         refused open, both accounts counted in the refusal, and the value \
+         unchanged on disk.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/mod.rs",
         "assert!",
-        2,
+        5,
         "same #[cfg(test)] module: the application's refusal is the Range \
          `advance_to` gives, and the handle's next call is Poisoned -- the \
-         assertion the item exists for.",
+         assertion the item exists for. The malformed-mark test adds three: \
+         `add`'s refusal as `Corrupt` naming the malformation, no record \
+         stored by it, and both accounts refused as `TagUnresolved`.",
     ),
     (
         "crates/mochimo-crypto/src/cli/args.rs",
@@ -8014,10 +8021,15 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/mod.rs",
         "panic!",
-        7,
+        21,
         "same #[cfg(test)] module: `unwrap_or_else(|e| panic!(..))` on the \
          steps that must succeed around the one that must fail -- create, \
-         add, the generation reads, the reopen and the view.",
+         add, the generation reads, the reopen and the view. The \
+         malformed-mark test adds fourteen: the same idiom over its store's \
+         setup (create, the marked and the unmarked add, the adoption of the \
+         master) and its reopen, the control's open, and per malformed value \
+         the mark read twice, the generation read three times, the clearing \
+         and the view; and the arm for a wallet that opens when it must not.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/medium.rs",
