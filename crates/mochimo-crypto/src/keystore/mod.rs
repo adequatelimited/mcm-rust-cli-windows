@@ -1273,7 +1273,7 @@ impl<M: Medium> Keystore<M> {
     /// [`Error::Poisoned`] after a failed commit, and [`Error::Corrupt`] for
     /// a mark that is not a whole number of tags in strictly ascending order,
     /// which only a writer other than this library produces. Every caller
-    /// then holds no account as awaiting, the base partition.
+    /// then holds no account as awaiting, as in a store with no mark.
     pub(crate) fn awaiting_marks(&self) -> Result<BTreeSet<Tag>> {
         self.live()?;
         marks_in(&self.meta)

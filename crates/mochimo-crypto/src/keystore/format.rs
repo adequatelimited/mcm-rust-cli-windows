@@ -275,9 +275,11 @@ pub(crate) struct RecordRef<'a> {
 /// The wallet-scoped metadata, in memory: one map from name to value. It is
 /// the library's entire metadata vocabulary -- no typed accessors, no key
 /// registry, no account scope. Names are printable ASCII
-/// ([`META_NAME_MIN`]..=[`META_NAME_MAX`] bytes); values are opaque bytes
-/// the library never interprets, validates or prunes. `BTreeMap` gives the
-/// canonical byte-ascending name order for free.
+/// ([`META_NAME_MIN`]..=[`META_NAME_MAX`] bytes); a value under a
+/// consumer's name is opaque bytes the library never interprets, validates
+/// or prunes, and the library reads only its own entry, the awaiting-balance
+/// mark under the reserved prefix (`keystore::RESERVED_META_PREFIX`).
+/// `BTreeMap` gives the canonical byte-ascending name order for free.
 pub(crate) type WalletMeta = BTreeMap<String, Vec<u8>>;
 
 /// The parsed state: generation, the sorted slots and the wallet metadata.

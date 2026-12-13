@@ -1805,7 +1805,7 @@ fn add_asks_no_node() {
 /// stored at key position 0 by anything but `add` -- here as `create` and
 /// `restore` store it -- reads in sync against an honest node and, against a
 /// node that answers *account not found* for the same funded tag, is refused
-/// exactly as before `add` existed: exit 2 with the three readings,
+/// as every unmarked account is: exit 2 with the three readings,
 /// `status` with the DIVERGED page, and two such accounts refused together.
 /// Nothing calls it awaiting and nothing writes to the store.
 #[test]

@@ -5,7 +5,8 @@
 //!
 //! `create` signs nothing and constructs no `Wallet`, so it runs before the
 //! account is funded. (Every command that goes through `Wallet::open` refuses
-//! a tag the ledger has never held.)
+//! a tag the ledger has never held, unless `add` stored the account as new;
+//! `create` marks nothing, so its account 0 is refused until it is funded.)
 //!
 //! # The recovery phrase
 //!
