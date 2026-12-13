@@ -393,6 +393,7 @@ Features of note:
 ## Further reading
 
 - [`docs/specification.md`](docs/specification.md) — wire formats, keystore, reconciliation, Mesh client, CLI semantics
+- [`CHANGELOG.md`](CHANGELOG.md) — what each release changed, and what it means for stores and for programs built on the library
 - `tawara --help` — the command list built into the binary
 
 ---
