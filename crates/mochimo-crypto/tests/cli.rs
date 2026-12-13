@@ -1971,7 +1971,7 @@ fn reconcile_clears_the_mark_of_every_account_the_chain_shows() {
     let chain = || MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(2), 5)), (tag1, ChainState::Absent)]));
     let r = cli::run(ks, chain(), &Command::Reconcile { tag: TAG, advance_to: 2 });
     assert_eq!(r.code, Code::Ok, "{}", r.text);
-    assert_says(&r, "One write was made before this decision", "the clearing");
+    assert_says(&r, "One write was made besides this decision's", "the clearing");
     assert_says(&r, "advanced account", "the decision");
     assert!(!r.text.contains(&format!("account {}: the node did not resolve", hexs(&tag1))), "the awaiting account was reported as diverged:\n{}", r.text);
     assert_eq!(marked_on_disk(&dir), (vec![tag1], 5), "reconcile did not clear the shown account's mark, or cleared the other");
@@ -7762,6 +7762,76 @@ fn a_reconcile_cancelled_at_any_point_writes_nothing() {
         drop(ks);
         assert_eq!(dir.snapshot_bytes(), before, "a cancel at asking {at} changed the snapshot");
         assert_eq!(stored_index(&dir), 0, "a cancel at asking {at} moved the index");
+    }
+}
+
+/// The same walk over an account `add` stored, which the chain shows: the
+/// control advances and clears the mark once its decision is made, and a
+/// reconcile cancelled at any point clears no mark either -- the snapshot
+/// is unchanged and still marked.
+#[test]
+fn a_reconcile_cancelled_at_any_point_clears_no_mark() {
+    use mochimo_crypto::cli::reconcile;
+    use mochimo_crypto::recon::{Cancel, Unfinished};
+    let m = master();
+    let chain = || Chain::new(&[(TAG, ChainState::At(addr_at(3), 1_000))]);
+
+    let (dir, mut ks) = marked_store("cli-reconcile-cancel-marked-measure");
+    let measure = StopAt::new(u32::MAX);
+    let ask = || measure.ask();
+    let reviewed = reconcile::advance_acknowledged_with(&mut ks, &MeshClient::new(chain()), &TAG, Some(&m), 3, &Cancel::when(&ask))
+        .unwrap_or_else(|e| panic!("an uncancelled reconcile failed: {e:?}"));
+    assert_eq!(reviewed.outcome, reconcile::Outcome::Advanced { index: 3 }, "the control did not advance");
+    assert_eq!(reviewed.cleared, vec![TAG], "the control did not clear the shown account's mark");
+    drop(ks);
+    assert_eq!((stored_index(&dir), marked_on_disk(&dir)), (3, (Vec::new(), 4)));
+    let askings = measure.asked.get();
+
+    for (at, stop) in (0..askings).flat_map(|at| [(at, StopAt::new(at)), (at, StopAt::once(at))]) {
+        let (dir, mut ks) = marked_store("cli-reconcile-cancel-marked");
+        let before = dir.snapshot_bytes();
+        let ask = || stop.ask();
+        let result = reconcile::advance_acknowledged_with(&mut ks, &MeshClient::new(chain()), &TAG, Some(&m), 3, &Cancel::when(&ask));
+        assert!(
+            matches!(result, Err(Unfinished::Cancelled)),
+            "a cancel at asking {at} came back as {:?}",
+            result.as_ref().map(|r| &r.outcome)
+        );
+        drop(ks);
+        assert_eq!(dir.snapshot_bytes(), before, "a cancel at asking {at} changed the snapshot");
+        assert_eq!(marked_on_disk(&dir), (vec![TAG], 5), "a cancel at asking {at} cleared the mark");
+    }
+}
+
+/// A restore that finds the account already held, `add` having stored it,
+/// clears its mark once the chain has shown it -- and a restore cancelled at
+/// any point, the check before that commit included, clears nothing.
+#[test]
+fn a_restore_of_a_held_marked_account_cancelled_at_any_point_clears_no_mark() {
+    use mochimo_crypto::cli::restore;
+    use mochimo_crypto::recon::{Cancel, Unfinished};
+    let m = master();
+    let chain = || MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 1_000))]));
+
+    let (dir, mut ks) = marked_store("cli-restore-cancel-marked-measure");
+    let measure = StopAt::new(u32::MAX);
+    let ask = || measure.ask();
+    let restored = restore::restore_account_with(&mut ks, &chain(), &m, 0, None, &Cancel::when(&ask))
+        .unwrap_or_else(|e| panic!("an uncancelled restore failed: {e:?}"));
+    assert!(restored.held_at.is_some() && restored.cleared, "the control did not clear the held account's mark");
+    drop(ks);
+    assert_eq!(marked_on_disk(&dir), (Vec::new(), 4));
+    let askings = measure.asked.get();
+
+    for (at, stop) in (0..askings).flat_map(|at| [(at, StopAt::new(at)), (at, StopAt::once(at))]) {
+        let (dir, mut ks) = marked_store("cli-restore-cancel-marked");
+        let before = dir.snapshot_bytes();
+        let ask = || stop.ask();
+        let result = restore::restore_account_with(&mut ks, &chain(), &m, 0, None, &Cancel::when(&ask));
+        assert!(matches!(result, Err(Unfinished::Cancelled)), "a cancel at asking {at} was not a cancel");
+        drop(ks);
+        assert_eq!(dir.snapshot_bytes(), before, "a cancel at asking {at} changed the snapshot");
+        assert_eq!(marked_on_disk(&dir), (vec![TAG], 5), "a cancel at asking {at} cleared the mark");
     }
 }
 

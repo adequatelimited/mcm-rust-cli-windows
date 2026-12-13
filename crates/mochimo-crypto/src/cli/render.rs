@@ -1702,13 +1702,13 @@ fn reconciled(
         }
         r
     };
-    // The one write a review can make before its decision: clearing the
+    // The one write a review makes besides its decision's own: clearing the
     // awaiting-balance marks of accounts the chain showed.
     let (report, nothing) = match reviewed.cleared.as_slice() {
         [] => (report, "Nothing was written."),
         cleared => (
             format!(
-                "{report}One write was made before this decision: the chain has shown {} \
+                "{report}One write was made besides this decision's: the chain has shown {} \
                  account(s) that `add` stored as new on this install ({}), so their \
                  awaiting-balance marks were cleared, and each is an ordinary account from now \
                  on.\n\n",

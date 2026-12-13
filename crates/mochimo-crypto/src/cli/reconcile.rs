@@ -177,7 +177,8 @@ pub struct Reviewed {
     pub accounts: usize,
     /// The accounts whose awaiting-balance mark this review cleared, in tag
     /// order, because the chain showed them. The clearing commit is made
-    /// before the decision's own write, if it makes one.
+    /// once the decision is made, after its own write if it makes one, and
+    /// not at all when the review is cancelled or fails.
     pub cleared: Vec<Tag>,
     /// The decision.
     pub outcome: Outcome,
@@ -437,20 +438,18 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
         }
     }
     // A marked account the chain has shown is an ordinary account from here
-    // on: its mark is cleared in one commit before anything else is decided
-    // or written, so the decision below sees what the store will hold. A
-    // failed commit poisons the store and is returned.
-    if !shown.is_empty() {
-        reviewed.cleared = store.clear_awaiting(&shown)?;
-    }
+    // on. Its mark is cleared in one commit once the decision is made, on
+    // every path that returns one (`with_marks_cleared`), so a cancelled or
+    // failed review writes no clearing; a failed clearing commit poisons the
+    // store and is returned in place of the decision.
     let divergence = match named {
         Some(Ok(status)) => {
             reviewed.outcome = Outcome::NothingToReconcile(status);
-            return Ok(reviewed);
+            return with_marks_cleared(store, reviewed, &shown);
         }
         Some(Err(d)) => d,
         // Unreachable: `tags.contains(tag)` was checked above.
-        None => return Ok(reviewed),
+        None => return with_marks_cleared(store, reviewed, &shown),
     };
 
     let refused = |target: Option<u32>| match direction {
@@ -462,16 +461,16 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
     // either direction, so the named refusal is the decision.
     if named_awaiting {
         reviewed.outcome = Outcome::Awaiting;
-        return Ok(reviewed);
+        return with_marks_cleared(store, reviewed, &shown);
     }
 
     let Some(ack) = Acknowledged::of(&divergence, direction) else {
         reviewed.outcome = refused(None);
-        return Ok(reviewed);
+        return with_marks_cleared(store, reviewed, &shown);
     };
     if ack.target() != to {
         reviewed.outcome = refused(Some(ack.target()));
-        return Ok(reviewed);
+        return with_marks_cleared(store, reviewed, &shown);
     }
     let access = match recon::access_for(store, tag, master) {
         Ok(a) => a,
@@ -479,7 +478,7 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
         Err(d) => {
             reviewed.reports.push(d);
             reviewed.outcome = refused(None);
-            return Ok(reviewed);
+            return with_marks_cleared(store, reviewed, &shown);
         }
     };
     if cancel.stop() {
@@ -527,5 +526,23 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
         Err(e) => return Err(e.into()),
     };
     reviewed.outcome = outcome;
+    with_marks_cleared(store, reviewed, &shown)
+}
+
+/// The review's decision, returned once the awaiting-balance marks of the
+/// accounts in `shown` are cleared in one commit (`Keystore::clear_awaiting`).
+///
+/// # Errors
+///
+/// [`Error::AwaitingMarkNotCleared`] when the commit failed; the store is
+/// poisoned then.
+fn with_marks_cleared<M: Medium, E: From<Error>>(
+    store: &mut Keystore<M>,
+    mut reviewed: Reviewed,
+    shown: &[Tag],
+) -> core::result::Result<Reviewed, E> {
+    if !shown.is_empty() {
+        reviewed.cleared = store.clear_awaiting(shown)?;
+    }
     Ok(reviewed)
 }

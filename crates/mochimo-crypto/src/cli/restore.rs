@@ -231,7 +231,8 @@ pub fn restore_account<M: Medium, T: Transport>(
 }
 
 /// [`restore_account`] with cancellation: `cancel` is checked before the
-/// node is queried, at each scan position, and before the commit.
+/// node is queried, at each scan position, and before the commit: the add,
+/// or for a held account `add` marked, the clearing of its mark.
 ///
 /// A cancel returns [`Unfinished::Cancelled`] and nothing has been written.
 /// A cancel after the commit is too late, and the call returns the account
@@ -321,6 +322,12 @@ fn restore_asking<M: Medium, T: Transport, E: From<RestoreFailure>>(
     };
 
     if let Some(view) = store.view(&found.tag).map_err(cannot_store)? {
+        // A cancel before the clearing commit writes nothing, as before the
+        // add below. A held account with no mark gets no clearing commit, so
+        // nothing is asked for it.
+        if store.awaiting_marks().is_ok_and(|marks| marks.contains(&found.tag)) && cancel.stop() {
+            cancelled()?;
+        }
         let cleared = cleared_on_sight(store, &found.tag)?;
         return Ok(Restored {
             found,
