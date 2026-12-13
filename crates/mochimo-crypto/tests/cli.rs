@@ -2138,9 +2138,10 @@ fn reconcile_clears_the_mark_of_every_account_the_chain_shows() {
 
 /// `reconcile` clears the marks of the accounts the chain showed ahead of
 /// its advance or rollback, so a clearing commit that fails moves no index:
-/// the page is the clearing failure, and in either direction the index on
-/// disk is where it was. The store holds the mark or does not, whole either
-/// way: the medium fails its first call after performing it.
+/// the page is the clearing failure, which says no index was moved, and in
+/// either direction the index on disk is where it was. The store holds the
+/// mark or does not, whole either way: the medium fails its first call
+/// after performing it.
 #[test]
 fn a_reconcile_whose_clearing_fails_says_so_and_moves_no_index() {
     use mochimo_crypto::keystore::{Disk, Instrumented};
@@ -2162,6 +2163,7 @@ fn a_reconcile_whose_clearing_fails_says_so_and_moves_no_index() {
         let r = cli::run(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(2), 5))])), &cmd);
         assert_eq!(r.code, Code::Refused, "{name}:\n{}", r.text);
         assert_says(&r, "the commit that clears its mark failed", name);
+        assert_says(&r, "nothing else was written: no index was moved", name);
         assert!(
             !r.text.contains("advanced account") && !r.text.contains("rolled account"),
             "{name}: the page reports a move:\n{}",
@@ -2227,54 +2229,67 @@ fn an_import_refused_by_a_failed_clearing_does_not_say_nothing_was_written() {
 
 /// On Windows a clearing that leaves no wallet metadata ends by overwriting
 /// the store's older copy, the version-5 image it supersedes. Failed at that
-/// step, `status` refuses with the clearing failure, whose text names the
-/// case; the mark is already cleared on disk and the store is version 4,
-/// and running `status` again changes neither slot.
+/// step, the command refuses with the clearing failure, whose text names the
+/// case and says nothing else was written; the mark is already cleared on
+/// disk and the store is version 4. Run again, the command clears nothing
+/// more and does the rest of its work: `status` writes nothing, and
+/// `reconcile`, whose clearing comes ahead of its move, makes the advance
+/// or the rollback the first run did not, and its page says so.
 #[cfg(windows)]
 #[test]
-fn a_clearing_failed_at_the_older_copy_is_named_and_running_again_changes_nothing() {
+fn a_clearing_failed_at_the_older_copy_is_named_and_the_next_run_does_the_rest() {
     use mochimo_crypto::cli::reconcile;
     use mochimo_crypto::keystore::{Call, Disk, Instrumented};
     let m = master();
-    let seed = |name: &str| {
+    // A store holding account 0, which `add` marked, at key position
+    // `stored`.
+    let seed = |name: &str, stored: u32| {
         let dir = ScratchDir::new(name);
         let mut ks = Keystore::create_with(dir.path(), Instrumented::new(Disk), &keystore_harness::init())
             .unwrap_or_else(|e| panic!("{e}"));
         let _durable = ks.adopt_master(&m).unwrap_or_else(|e| panic!("{e}"));
         let _added = mochimo_crypto::cli::add::add_account(&mut ks, 0, &m).unwrap_or_else(|e| panic!("{e}"));
+        if stored > 0 {
+            let _receipt = ks.persist_advance_to(&TAG, chain::pos(stored)).unwrap_or_else(|e| panic!("{e}"));
+        }
         ks.medium_mut().reset_calls();
         (dir, ks)
     };
-    let shown = || MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 9))]));
+    // A control's slot writes, by call number: the clearing's new image,
+    // then its overwrite of the older copy, then any write after it.
+    let slot_writes = |ks: &Keystore<Instrumented<Disk>>| -> Vec<usize> {
+        ks.medium()
+            .calls()
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches!(c, Call::WriteSlot { .. }))
+            .map(|(k, _)| k + 1)
+            .collect()
+    };
+    let names_the_case = |what: &str, text: &str| {
+        for needle in [
+            "nothing else was written: no index was moved",
+            "On Windows a clearing that leaves no wallet metadata ends by overwriting the older of the store's two copies",
+            "the mark is already cleared",
+            "running the command again clears nothing more and carries out the rest of the command",
+            "opens the store only after this build next writes to it",
+        ] {
+            assert!(text.contains(needle), "{what}: the clearing failure does not say {needle:?}:\n{text}");
+        }
+    };
 
-    // The control: the clearing's calls, and which one overwrites the older
-    // copy -- the second slot write.
-    let (_control, mut ks) = seed("cli-clearing-older-copy-control");
+    // `status`: the clearing is its one write.
+    let shown = || MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 9))]));
+    let (_control, mut ks) = seed("cli-clearing-older-copy-control", 0);
     let _status = reconcile::status(&mut ks, &shown(), &TAG, Some(&m), None).unwrap_or_else(|e| panic!("{e}"));
-    let writes: Vec<usize> = ks
-        .medium()
-        .calls()
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| matches!(c, Call::WriteSlot { .. }))
-        .map(|(k, _)| k + 1)
-        .collect();
+    let writes = slot_writes(&ks);
     assert_eq!(writes.len(), 2, "the clearing did not write the new image and then the older copy: {:?}", ks.medium().calls());
     drop(ks);
-
-    let (dir, mut ks) = seed("cli-clearing-older-copy");
+    let (dir, mut ks) = seed("cli-clearing-older-copy", 0);
     ks.medium_mut().stop_after(Some(writes[1]));
     let e = reconcile::status(&mut ks, &shown(), &TAG, Some(&m), None).err().unwrap_or_else(|| panic!("the failed overwrite was not reported"));
     assert!(matches!(e, mochimo_crypto::Error::AwaitingMarkNotCleared { .. }), "{e:?}");
-    let text = e.to_string();
-    for needle in [
-        "On Windows a clearing that leaves no wallet metadata ends by overwriting the older of the store's two copies",
-        "the mark is already cleared",
-        "running the command again changes nothing",
-        "opens the store only after this build next writes to it",
-    ] {
-        assert!(text.contains(needle), "the clearing failure does not say {needle:?}:\n{text}");
-    }
+    names_the_case("status", &e.to_string());
     drop(ks);
     assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "the mark is not cleared on disk after the new image's flush");
     let before = dir.slot_bytes();
@@ -2282,6 +2297,41 @@ fn a_clearing_failed_at_the_older_copy_is_named_and_running_again_changes_nothin
     assert_eq!(r.code, Code::Ok, "{}", r.text);
     assert!(!r.text.contains("mark was cleared"), "a second run reported a clearing:\n{}", r.text);
     assert_eq!(dir.slot_bytes(), before, "running status again wrote to the store");
+
+    // `reconcile`, advancing from position 0 and rolling back from 3, the
+    // chain holding the account at 2: the first run moves no index, the
+    // second makes the move.
+    let at_two = || MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(2), 5))]));
+    for (name, stored, cmd, moved) in [
+        ("cli-clearing-older-copy-advance", 0, Command::Reconcile { tag: TAG, advance_to: 2 }, "advanced account"),
+        ("cli-clearing-older-copy-rollback", 3, Command::Rollback { tag: TAG, rollback_to: 2 }, "rolled account"),
+    ] {
+        let (_control, mut ks) = seed(&format!("{name}-control"), stored);
+        let reviewed = match stored {
+            0 => reconcile::advance_acknowledged(&mut ks, &at_two(), &TAG, Some(&m), 2),
+            _ => reconcile::rollback_acknowledged(&mut ks, &at_two(), &TAG, Some(&m), 2),
+        }
+        .unwrap_or_else(|e| panic!("{name}: the control failed: {e}"));
+        assert_eq!(reviewed.cleared, vec![TAG], "{name}: the control did not clear the mark");
+        let writes = slot_writes(&ks);
+        assert_eq!(writes.len(), 3, "{name}: the clearing's two slot writes and the move's one: {:?}", ks.medium().calls());
+        drop(ks);
+
+        let (dir, mut ks) = seed(name, stored);
+        ks.medium_mut().stop_after(Some(writes[1]));
+        let r = cli::run(ks, at_two(), &cmd);
+        assert_eq!(r.code, Code::Refused, "{name}:\n{}", r.text);
+        names_the_case(name, &r.text);
+        assert!(!r.text.contains(moved), "{name}: the first run's page reports a move:\n{}", r.text);
+        assert_eq!(stored_index(&dir), stored, "{name}: the first run moved the index");
+        assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "{name}: the mark is not cleared on disk");
+
+        let r = cli::run(reopen(name, dir.path()).result.unwrap_or_else(|e| panic!("{e}")), at_two(), &cmd);
+        assert_eq!(r.code, Code::Ok, "{name}: the second run did not make the move:\n{}", r.text);
+        assert_says(&r, moved, name);
+        assert!(!r.text.contains("One write was made besides"), "{name}: the second run reported a clearing:\n{}", r.text);
+        assert_eq!(stored_index(&dir), 2, "{name}: the second run did not move the index");
+    }
 }
 
 /// `discover` and `restore` ask the chain about held accounts too: an

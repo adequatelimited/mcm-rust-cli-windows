@@ -76,7 +76,7 @@ Builds from the pull request's own head, `58b0715`, also call themselves 2.0.0. 
 - `reconcile` clears the marks of the accounts the chain showed ahead of its advance or rollback, once its last cancel check has passed, so a failed clearing moves no index and no page leaves out a move that was written.
 - The docs name the commands that clear a mark and the refusals that return before clearing, and the pages name what clears one: the next `balance` or `status` once the chain shows the account.
 - An import refused because its clearing commit failed no longer says nothing was written to the store.
-- The clearing failure's text names the step on Windows after which the mark is already cleared and running the command again changes nothing.
+- The clearing failure's text says that nothing else was written and no index moved, since the clearing comes before every other write a command makes; and it names the step on Windows after which the mark is already cleared, when running the command again clears nothing more and carries out the rest of the command, `reconcile`'s move included.
 - `add` on a version-3 store says the clearing leaves it at version 4, not 3, and which builds never open it again; a clearing page says the store is now version 4, never version 4 again.
 - The help's command list says `discover` adds nothing, as its closing paragraph and README do.
 - `AwaitingMarkFull` with no account marked names the route that needs no mark instead of funding one.
