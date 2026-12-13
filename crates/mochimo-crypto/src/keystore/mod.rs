@@ -1035,7 +1035,7 @@ impl<M: Medium> Keystore<M> {
                 // The image on disk is now the one just sealed, whichever way
                 // its version moved: an older store is upgraded by its first
                 // commit, and a store whose last wallet-metadata name was
-                // removed is version 4 again.
+                // removed is version 4.
                 self.on_disk_version = version;
                 Ok(Durable(()))
             }
@@ -1292,7 +1292,7 @@ impl<M: Medium> Keystore<M> {
     /// A tag the mark does not name is passed over, and when the mark names
     /// none of `shown` (or cannot be read, so names none) nothing is
     /// written. Taking out the last tag removes the entry, so a store whose
-    /// metadata held only the mark is sealed as version 4 again, the
+    /// metadata held only the mark is sealed as version 4, the
     /// superseded Windows slot made vacant as [`Keystore::remove_wallet_meta`]
     /// does. Returns the tags this commit took out, in tag order.
     ///
@@ -1627,7 +1627,7 @@ impl<M: Medium> Keystore<M> {
     /// nothing changed, so there is no commit and the generation does not
     /// move.
     ///
-    /// Removing the last name seals the store as version 4 again, which
+    /// Removing the last name seals the store as version 4, which
     /// every build that reads version 4 opens. On Windows the commit also
     /// makes the slot holding the version-5 image it supersedes vacant (see
     /// `Keystore::write_slots`).

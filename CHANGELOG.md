@@ -12,11 +12,11 @@ Pull request #1 — wallet-scoped metadata, and accounts stored before they are 
 ### Compatibility
 
 - A store without wallet metadata stays format version 4, written byte for byte as earlier builds write it, and every earlier build opens it.
-- A store is version 5 only while it holds wallet metadata: a consumer's own entries, or the mark an `add` leaves. The mark clears at the first sighting of each marked account, and the commit that clears the last of it, with no other entry left, writes version 4 again (on Windows it also makes the superseded version-5 slot vacant).
+- A store is version 5 only while it holds wallet metadata: a consumer's own entries, or the mark an `add` leaves. The mark clears at the first sighting of each marked account, and the commit that clears the last of it, with no other entry left, writes version 4 (on Windows it also makes the superseded version-5 slot vacant).
 - Earlier builds — Tawara 0.1.0, desktop and mobile, and earlier command-line builds — refuse a version-5 store as an unsupported version, from its version word, before decrypting anything, and change nothing on disk.
 - This build reads versions 3, 4 and 5, a version-5 image with no section included, which the first version-5 builds wrote for every store; its next commit writes version 4.
 - A seed phrase recovers the same accounts in every build.
-- A command whose write raises a store's version says so on its page, and a page that reports clearing the mark's last entry says when the store is version 4 again.
+- A command whose write raises a store's version says so on its page, and a page that reports clearing the mark's last entry says when the store is now version 4.
 
 ### Breaking changes to the library API
 

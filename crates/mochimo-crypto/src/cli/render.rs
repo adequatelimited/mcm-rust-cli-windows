@@ -39,12 +39,15 @@ fn upgrade(upgraded: Upgraded) -> String {
 }
 
 /// The note `add` prints when the account's awaiting-balance mark raised
-/// the store's format version. From version 4 the mark is the store's only
-/// wallet metadata, so the version falls back once the mark is cleared, and
-/// the note says when; any other crossing gets [`upgrade`]'s note.
+/// the store's format version. Once the mark is cleared and no other wallet
+/// metadata is left, the store is written as version 4, and the note says
+/// when. From version 4 that is the version it had; from an older one it is
+/// not, so the note also names the builds that will not open the store
+/// again. Any other crossing gets [`upgrade`]'s note.
 fn added_upgrade(upgraded: Upgraded) -> String {
+    let v4 = crate::keystore::format::V4_VERSION;
     match upgraded {
-        Some(Upgrade { from, to }) if to > from && from == crate::keystore::format::V4_VERSION => format!(
+        Some(Upgrade { from, to }) if to > from && from == v4 => format!(
             "\n\nThis store is now format version {to}; it was version {from} until this command. It \
              stays version {to} while an account added here waits for the chain to show it, or while \
              anything else is kept in the wallet metadata, and until then an older build of this \
@@ -52,19 +55,30 @@ fn added_upgrade(upgraded: Upgraded) -> String {
              shows an added account, the next `balance` or `status` clears that account's mark. \
              Nothing was retyped and nothing needs to be."
         ),
+        Some(Upgrade { from, to }) if to > from && from < v4 => format!(
+            "\n\nThis store is now format version {to}; it was version {from} until this command. It \
+             stays version {to} while an account added here waits for the chain to show it, or while \
+             anything else is kept in the wallet metadata, and until then an older build of this \
+             wallet, one that reads version {v4} and not {to}, will not open it. Once the chain \
+             shows an added account, the next `balance` or `status` clears that account's mark, and \
+             when no wallet metadata is left the store is written as version {v4}, not {from}: an \
+             older build that reads version {from} and not {v4} will not open it again. Nothing was \
+             retyped and nothing needs to be."
+        ),
         other => upgrade(other),
     }
 }
 
 /// The note a page that reports a clearing of the awaiting-balance mark
 /// carries when that clearing took the last wallet metadata out of the
-/// store: the version it is again, and the builds that open it again. Empty
-/// for a clearing beside which other metadata keeps the version, as for
-/// every page that cleared nothing.
+/// store: the version it is now, and the builds that open it again. It does
+/// not say the store is that version again: a store `add` raised from an
+/// older version never was. Empty for a clearing beside which other
+/// metadata keeps the version, as for every page that cleared nothing.
 fn lowered_note(lowered: Lowered) -> String {
     match lowered {
         Some(Lowering { from, to }) if to < from => format!(
-            "\n\nThis store is format version {to} again: clearing the awaiting-balance mark left it \
+            "\n\nThis store is now format version {to}: clearing the awaiting-balance mark left it \
              holding no wallet metadata, and it was version {from} until this command. An older \
              build of this wallet, one that reads version {to} and not {from}, opens it again."
         ),

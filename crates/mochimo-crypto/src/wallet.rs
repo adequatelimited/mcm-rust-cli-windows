@@ -1003,7 +1003,7 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
 
     /// Remove one name from the wallet-scoped metadata, as one ordinary
     /// commit. Removing an absent but rule-conforming name succeeds and does
-    /// nothing; removing the last name makes the store version 4 again. A
+    /// nothing; removing the last name makes the store version 4. A
     /// mirror of [`Keystore::remove_wallet_meta`], refusing what it refuses,
     /// a reserved name included; touches no reconciled session state. A
     /// failed commit poisons the store as [`Wallet::set_wallet_meta`]'s does.

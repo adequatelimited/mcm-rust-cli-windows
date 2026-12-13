@@ -90,7 +90,7 @@
 //!   read, with 195-byte records and no meta section. Its body layout is
 //!   version 5's without the section, so the version word says whether a
 //!   section follows the records: a store becomes version 5 only by storing
-//!   a name, and is version 4 again from the commit that removes its last
+//!   a name, and is version 4 from the commit that removes its last
 //!   one. A build that reads version 4 and not 5 therefore opens every
 //!   store holding no wallet metadata. A version-5 image with no section,
 //!   which the first version-5 builds sealed for every store, is still read;
