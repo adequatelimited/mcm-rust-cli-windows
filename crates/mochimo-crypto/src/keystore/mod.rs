@@ -206,6 +206,23 @@ use medium::{SNAPSHOT_NAME, TEMP_NAME};
 
 pub(crate) const LOCK_NAME: &str = "keystore.lock";
 
+/// The prefix of every wallet-metadata name the library keeps its own state
+/// under. [`Keystore::set_wallet_meta`] and [`Keystore::remove_wallet_meta`]
+/// refuse such a name ([`Error::MetaNameReserved`]), so no consumer can write
+/// or remove one of the library's entries; reading one is permitted.
+pub const RESERVED_META_PREFIX: &str = "mochimo-crypto.";
+
+/// The metadata methods' name rule: the wire's
+/// ([`format::checked_meta_name`]), and no name under
+/// [`RESERVED_META_PREFIX`]. Checked before anything is sealed.
+fn checked_consumer_meta_name(name: &str) -> Result<()> {
+    format::checked_meta_name(name)?;
+    if name.starts_with(RESERVED_META_PREFIX) {
+        return Err(Error::MetaNameReserved);
+    }
+    Ok(())
+}
+
 /// Evidence that the commit's durable steps completed: on Unix all four,
 /// ending with the directory fsync; on Windows the slot writes, ending with
 /// the flush of the slot just written. Constructed only in the `Ok` arm of
@@ -1370,7 +1387,9 @@ impl<M: Medium> Keystore<M> {
     /// registry: a consumer namespaces its own keys (reverse-DNS style, for
     /// example `app.example.labels`) and other consumers' keys are carried
     /// verbatim through its commits. A name is printable ASCII,
-    /// [`format::META_NAME_MIN`]..=[`format::META_NAME_MAX`] bytes.
+    /// [`format::META_NAME_MIN`]..=[`format::META_NAME_MAX`] bytes, and does
+    /// not begin [`RESERVED_META_PREFIX`]: the library keeps its own state
+    /// under that prefix, and no consumer can write it.
     ///
     /// The first name stored in a store with no metadata crosses the
     /// format version: the store is sealed as version 5 from this commit on,
@@ -1382,10 +1401,11 @@ impl<M: Medium> Keystore<M> {
     ///
     /// [`Error::Range`] for a name outside the rule, naming the length or
     /// the offending byte, and for a value that would push the section past
-    /// its 64 KiB cap; the write is refused and nothing changes, on disk or
+    /// its 64 KiB cap; [`Error::MetaNameReserved`] for a name beginning
+    /// [`RESERVED_META_PREFIX`]. A refused write changes nothing, on disk or
     /// in memory. The errors any other keystore write can raise.
     pub fn set_wallet_meta(&mut self, name: &str, value: &[u8]) -> Result<Durable> {
-        format::checked_meta_name(name)?;
+        checked_consumer_meta_name(name)?;
         let (generation, slots) = self.live()?;
         // The prospective map is sealed, never the live one: memory is
         // never changed before a commit returns `Ok`.
@@ -1418,10 +1438,12 @@ impl<M: Medium> Keystore<M> {
     ///
     /// # Errors
     ///
-    /// [`Error::Range`] for a name outside the rule, and the errors any
-    /// other keystore write can raise.
+    /// [`Error::Range`] for a name outside the rule,
+    /// [`Error::MetaNameReserved`] for a name beginning
+    /// [`RESERVED_META_PREFIX`], present or not, and the errors any other
+    /// keystore write can raise.
     pub fn remove_wallet_meta(&mut self, name: &str) -> Result<()> {
-        format::checked_meta_name(name)?;
+        checked_consumer_meta_name(name)?;
         let (generation, slots) = self.live()?;
         if !self.meta.contains_key(name) {
             return Ok(());
@@ -1445,8 +1467,10 @@ impl<M: Medium> Keystore<M> {
     /// The value stored under one wallet-metadata name, if any.
     ///
     /// The bytes come back exactly as they were written: the library never
-    /// interprets them. A name that is absent, including one this build's
-    /// name rule would refuse, reads as `None`.
+    /// interprets a consumer's value. A name that is absent, including one
+    /// this build's name rule would refuse, reads as `None`. A name beginning
+    /// [`RESERVED_META_PREFIX`] reads like any other; only writing one is
+    /// refused.
     pub fn wallet_meta_value(&self, name: &str) -> Result<Option<&[u8]>> {
         self.live()?;
         Ok(self.meta.get(name).map(Vec::as_slice))

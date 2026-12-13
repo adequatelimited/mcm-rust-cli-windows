@@ -105,6 +105,11 @@ pub enum Error {
     Exists {
         what: &'static str,
     },
+    /// `Keystore::set_wallet_meta` or `Keystore::remove_wallet_meta` was
+    /// given a name beginning [`crate::keystore::RESERVED_META_PREFIX`],
+    /// which the library keeps for its own state. No consumer can write or
+    /// remove such a name; reading one is permitted.
+    MetaNameReserved,
     /// `cli::create::create` was given a password shorter than
     /// `cli::create::MIN_PASSWORD_LEN`. `chars` and `min` count Unicode
     /// scalar values, not bytes.
@@ -608,6 +613,14 @@ impl fmt::Display for Error {
                  against it (`address` lists what it holds). Nothing was changed",
             ),
             Error::Exists { what } => write!(f, "keystore: {what} already exists"),
+            Error::MetaNameReserved => write!(
+                f,
+                "wallet meta name: names beginning `{}` are reserved for this library's own state, \
+                 so none can be stored or removed through the metadata methods. A consumer keeps \
+                 its keys under its own namespace (for example `app.example.labels`). Nothing was \
+                 written",
+                crate::keystore::RESERVED_META_PREFIX
+            ),
             Error::PasswordTooShort { chars, min } => write!(
                 f,
                 "password is {chars} character(s); this wallet will not seal a store under fewer \

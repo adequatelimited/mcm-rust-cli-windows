@@ -495,6 +495,13 @@ fn a_mid_session_meta_write_is_a_local_commit_that_leaves_the_session_usable() {
         "the session stopped reconciling after a metadata write: {status:?}"
     );
 
+    // The library's own names are refused through the mirrors as they are
+    // through the store, and the refusal writes nothing.
+    let generation = w.store().generation().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(w.set_wallet_meta("mochimo-crypto.awaiting", b"x").err(), Some(Error::MetaNameReserved));
+    assert_eq!(w.remove_wallet_meta("mochimo-crypto.awaiting").err(), Some(Error::MetaNameReserved));
+    assert_eq!(w.store().generation().unwrap_or_else(|e| panic!("{e}")), generation, "a reserved name moved the store");
+
     // Remove through the mirror; a reopen of the store sees the removal.
     w.remove_wallet_meta("app.example.labels").unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(w.wallet_meta_value("app.example.labels").unwrap(), None);

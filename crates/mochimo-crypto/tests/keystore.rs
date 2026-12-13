@@ -722,6 +722,57 @@ fn wallet_meta_round_trips_through_commits_and_refuses_out_of_policy_names() {
     );
 }
 
+/// Names beginning `mochimo-crypto.` are the library's own.
+///
+/// `set_wallet_meta` and `remove_wallet_meta` refuse each with
+/// `MetaNameReserved`, present or not, and nothing is written: the store
+/// stays version 4 with its bytes unchanged. `wallet_meta_value` reads such
+/// a name like any other. A name outside the wire's rule is still refused as
+/// `Range` first, and a name that only resembles the prefix -- no dot, other
+/// case, the prefix not at the start -- is a consumer's like any other.
+#[test]
+fn reserved_meta_names_are_refused_for_writing_and_read_like_any_other() {
+    let dir = ScratchDir::new("wallet-meta-reserved");
+    let mut ks = keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+    let before = read_snapshot(&dir);
+    let generation = ks.generation().unwrap_or_else(|e| panic!("{e}"));
+    let reserved = ["mochimo-crypto.awaiting", "mochimo-crypto.", "mochimo-crypto.any other name"];
+    for name in reserved {
+        assert_eq!(ks.set_wallet_meta(name, b"x").err(), Some(Error::MetaNameReserved), "{name:?} was stored");
+        assert_eq!(ks.remove_wallet_meta(name).err(), Some(Error::MetaNameReserved), "{name:?} was removed");
+        assert_eq!(ks.wallet_meta_value(name).unwrap_or_else(|e| panic!("{e}")), None, "{name:?} did not read");
+    }
+    let err = ks.set_wallet_meta("mochimo-crypto.\n", b"x").err();
+    assert!(
+        matches!(err, Some(Error::Range { what: "wallet meta name byte", .. })),
+        "a reserved name outside the wire's rule was not refused by the rule first: {err:?}"
+    );
+    assert_eq!(ks.generation().unwrap_or_else(|e| panic!("{e}")), generation, "a refused name moved the generation");
+    assert_eq!(ks.format_version(), V4_VERSION, "a refused name changed the version");
+    assert!(
+        Error::MetaNameReserved.to_string().contains("mochimo-crypto."),
+        "the refusal does not name the reserved prefix: {}",
+        Error::MetaNameReserved
+    );
+    drop(ks);
+    assert_eq!(read_snapshot(&dir), before, "a refused reserved name changed the store on disk");
+
+    let mut ks = reopen("wallet-meta-reserved lookalikes", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let lookalikes = ["mochimo-crypto", "Mochimo-Crypto.awaiting", "app.mochimo-crypto.awaiting"];
+    for name in lookalikes {
+        let _durable = ks.set_wallet_meta(name, b"v").unwrap_or_else(|e| panic!("{name:?}: {e}"));
+        assert_eq!(ks.wallet_meta_value(name).unwrap_or_else(|e| panic!("{e}")), Some(&b"v"[..]));
+        ks.remove_wallet_meta(name).unwrap_or_else(|e| panic!("{name:?}: {e}"));
+    }
+    assert_eq!(ks.format_version(), V4_VERSION, "the lookalikes' last removal did not return the store to version 4");
+    println!(
+        "  reserved names: {} refused for set and remove with nothing written, {} lookalikes stored \
+         and removed as a consumer's",
+        reserved.len(),
+        lookalikes.len()
+    );
+}
+
 /// After one commit through `ks`, the value under `name` reads back from the
 /// live handle and, after a reopen, from disk, and the image on disk is
 /// version 5. Returns the reopened handle for the next step.
