@@ -479,9 +479,9 @@ fn created_text(dir: &Path, dest: &str, confirmed: Option<usize>) -> String {
         "\nThat destination is where funds are sent -- Base58 over the tag and its CRC16, the \
          form every Mochimo wallet takes. Give it to whoever is paying you.\n\nNext: `address` \
          with no argument prints it again, and `address <destination>` adds the 40-byte ledger \
-         address; both need no `--node` and work before this account has any funds. Every other \
-         command but `add` asks a node first, requires `--node`, and refuses until the account \
-         has been funded at least once.",
+         address; both need no `--node` and work before this account has any funds. `balance`, \
+         `send` and every other command that opens the wallet ask a node first, require `--node`, \
+         and refuse this account until it has been funded at least once.",
     );
     out
 }

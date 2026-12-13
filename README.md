@@ -304,7 +304,7 @@ Reconciliation is **per account**. An account whose state the wallet cannot expl
 
 Two different outcomes, and the exit code tells you which:
 
-- **Exit 3**, a page that begins with **REFUSED** — the wallet started, and the account you named is one it cannot explain, or one still awaiting balance. Everything else in the store still works.
+- **Exit 3** — the wallet started, and the account you named is one it cannot explain, on a page that begins with **REFUSED** and carries its report, or one still awaiting balance, on a page that says *this account is awaiting balance*. Everything else in the store still works.
 - **Exit 2**, a page that begins with **WALLET WILL NOT START** — *no* account reconciled and none is awaiting balance, so there is nothing to operate. A store holding one account is in this state whenever that account is unexplained; awaiting accounts never bring it on.
 
 ### “Account not found” from the Mesh
