@@ -116,6 +116,20 @@ fn held_in_place(stored: u32, cleared: bool) -> String {
     }
 }
 
+/// Whether a restore or import refusal is the failed commit clearing a held
+/// account's awaiting-balance mark. The clearing error's own text says what
+/// the store holds after it, the mark or not, so the page does not add that
+/// nothing was written.
+fn clearing_failed(failure: &crate::recon::RestoreFailure) -> bool {
+    matches!(
+        failure,
+        crate::recon::RestoreFailure::CannotStore {
+            cause: crate::Error::AwaitingMarkNotCleared { .. },
+            ..
+        }
+    )
+}
+
 /// The sentence a held account's not-moved line ends with when the chain's
 /// answer cleared its mark; empty otherwise.
 fn cleared_beside(cleared: bool) -> String {
@@ -670,9 +684,10 @@ fn outcome(outcome: &Outcome) -> Report {
             page.text.push_str(&lowered_note(*lowered));
             page
         }
-        Outcome::ImportRefused { account, failure } => Report::refused(format!(
-            "import of SDK account {account}: {failure}\n  Nothing was written to the store."
-        )),
+        Outcome::ImportRefused { account, failure } => Report::refused(match clearing_failed(failure) {
+            true => format!("import of SDK account {account}: {failure}"),
+            false => format!("import of SDK account {account}: {failure}\n  Nothing was written to the store."),
+        }),
         Outcome::EntitlementRead { tag, reading, ledger } => entitlement_page(tag, reading, ledger),
         Outcome::ExtensionImported {
             account_index,
@@ -687,11 +702,18 @@ fn outcome(outcome: &Outcome) -> Report {
             page.text.push_str(&lowered_note(*lowered));
             page
         }
-        Outcome::ExtensionImportRefused { tag, failure } => Report::refused(format!(
-            "import of the export's account for 0x{}: {failure}\n  Nothing was written to the store, \
-             and nothing the export decrypted to was written anywhere.",
-            hex_bytes(tag)
-        )),
+        Outcome::ExtensionImportRefused { tag, failure } => Report::refused(match clearing_failed(failure) {
+            true => format!(
+                "import of the export's account for 0x{}: {failure}\n  Nothing the export decrypted \
+                 to was written anywhere.",
+                hex_bytes(tag)
+            ),
+            false => format!(
+                "import of the export's account for 0x{}: {failure}\n  Nothing was written to the \
+                 store, and nothing the export decrypted to was written anywhere.",
+                hex_bytes(tag)
+            ),
+        }),
         Outcome::StakingSent {
             shipped,
             context,

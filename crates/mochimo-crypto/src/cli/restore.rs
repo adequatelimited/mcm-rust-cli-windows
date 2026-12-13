@@ -18,9 +18,9 @@
 //! position the scan reaches reproduces the chain's address
 //! ([`RestoreFailure::NoIndexReproducesTheAddress`]), and, for an extension
 //! import, the export records a position past the chain's
-//! ([`RestoreFailure::ExtensionKeyAlreadySigned`]). Their pages say nothing
-//! was written, which stays true; the mark stays until another command that
-//! clears marks sees the account. Restore and import never mark an account
+//! ([`RestoreFailure::ExtensionKeyAlreadySigned`]). The import pages and
+//! the second refusal's text say nothing was written, which stays true; the
+//! mark stays until another command that clears marks sees the account. Restore and import never mark an account
 //! they add.
 //!
 //! No CLI command holds a `Wallet` and a mutable `Keystore` at once. The

@@ -2132,6 +2132,55 @@ fn a_reconcile_whose_clearing_fails_says_so_and_moves_no_index() {
     }
 }
 
+/// An import refused because the commit clearing a held account's mark
+/// failed does not say that nothing was written to the store: the clearing
+/// error says the store holds the mark or does not. The extension import's
+/// page still says nothing the export decrypted to was written, and every
+/// other import refusal still says nothing was written.
+///
+/// The SDK import's page is rendered from its outcome: `add` marks only
+/// accounts derived from the store's own master, so no SDK account a store
+/// holds is marked.
+#[test]
+fn an_import_refused_by_a_failed_clearing_does_not_say_nothing_was_written() {
+    use mochimo_crypto::cli::outcome::{Decided, Outcome};
+    use mochimo_crypto::keystore::{Disk, Instrumented};
+    use mochimo_crypto::recon::RestoreFailure;
+    let m = master();
+    let tag1 = mochimo_crypto::derive::derive_account_tag(&m, 1);
+    // The export holds the store's own account 1, which `add` marked.
+    let dir = ScratchDir::new("cli-import-clearing-fails");
+    let mut ks = Keystore::create_with(dir.path(), Instrumented::new(Disk), &keystore_harness::init())
+        .unwrap_or_else(|e| panic!("{e}"));
+    let _durable = ks.adopt_master(&m).unwrap_or_else(|e| panic!("{e}"));
+    let _added = mochimo_crypto::cli::add::add_account(&mut ks, 1, &m).unwrap_or_else(|e| panic!("{e}"));
+    ks.medium_mut().stop_after(Some(1));
+    let export = extension_export::export(&m, extension_export::PASSWORD, &[extension_export::record(&m, 1, -1)]);
+    let first = mochimo_crypto::derive::derive_account(&m, 1).first_key().implicit_address();
+    let chain = MeshClient::new(Chain::new(&[(tag1, ChainState::At(first, 900))]));
+    let r = cli::run_import_extension(ks, chain, &export, extension_export::PASSWORD.as_bytes(), &tag1, None);
+    assert_eq!(r.code, Code::Refused, "{}", r.text);
+    assert_says(&r, "the commit that clears its mark failed", "the extension import refused by its clearing");
+    assert_says(&r, "Nothing the export decrypted to was written anywhere.", "the extension import refused by its clearing");
+    assert!(!r.text.contains("Nothing was written to the store"), "a refusal after a clearing commit said nothing was written:\n{}", r.text);
+
+    let page = |failure: RestoreFailure| {
+        cli::render::render(&Decided {
+            standing: Vec::new(),
+            outcome: Outcome::ImportRefused { account: 2, failure },
+        })
+    };
+    let not_cleared = mochimo_crypto::Error::AwaitingMarkNotCleared {
+        cause: Box::new(mochimo_crypto::Error::Io { op: "write_slot", kind: std::io::ErrorKind::Interrupted }),
+    };
+    let r = page(RestoreFailure::CannotStore { tag: TAG, cause: not_cleared });
+    assert_eq!(r.code, Code::Refused, "{}", r.text);
+    assert_says(&r, "the commit that clears its mark failed", "the SDK import refused by its clearing");
+    assert!(!r.text.contains("Nothing was written"), "a refusal after a clearing commit said nothing was written:\n{}", r.text);
+    let r = page(RestoreFailure::TagUnresolved { tag: TAG });
+    assert_says(&r, "Nothing was written to the store.", "the SDK import refused before any write");
+}
+
 /// `discover` and `restore` ask the chain about held accounts too: an
 /// account `add` stored that the node resolves has its mark cleared before
 /// the command returns, and each page says so instead of "nothing was
