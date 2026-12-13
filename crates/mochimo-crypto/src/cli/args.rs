@@ -412,7 +412,7 @@ tawara -h | --help | help
   discover [--to <N>]                      ask the node about accounts 0..=N derived from
                                            this store's seed and print what it said about
                                            each, N defaulting to 64 and running 1..=1024.
-                                           Writes nothing. It reports what the node
+                                           Adds nothing. It reports what the node
                                            ANSWERED and never that an account does not
                                            exist, which it cannot know
   restore --account <N> [--scan-to <M>]    re-derive an account and find its index;

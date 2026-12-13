@@ -2304,6 +2304,11 @@ fn discover_and_restore_clear_the_mark_of_a_held_account_the_node_resolves() {
     let ks = reopen("cli discover again", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
     let r = cli::run(ks, chain(), &Command::Discover { to: 2 });
     assert_says(&r, "the store is unchanged", "a sweep that cleared nothing");
+    // The help's command list says what its closing paragraph says: discover
+    // adds nothing, and its one write is a mark it clears.
+    assert!(args::HELP.contains("Adds nothing. It reports what the node"), "the help's discover entry does not say it adds nothing");
+    assert!(!args::HELP.contains("Writes nothing"), "the help says discover writes nothing, and it can clear a mark");
+    assert!(args::HELP.contains("its one write is the\nmark it clears"), "the help's discover paragraph does not name its one write");
 
     // restore of the held account 1, now funded.
     let paid = mochimo_crypto::addr::from_implicit(&tag1);
