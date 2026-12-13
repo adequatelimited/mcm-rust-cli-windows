@@ -8,7 +8,8 @@
 //!
 //! ```text
 //! PLAINTEXT HEADER, 51 bytes, all of it the AEAD's associated data (AAD):
-//!   magic[8] = "MCMKSTOR" | version u16 = 5 | kdf_id u8 = 1 (Argon2id v1.3)
+//!   magic[8] = "MCMKSTOR" | version u16 = 4, or 5 over a wallet-meta section
+//!   | kdf_id u8 = 1 (Argon2id v1.3)
 //!   | m_cost_kib u32 | t_cost u32 | p_cost u32 | salt[16] | nonce[12]
 //!
 //! CIPHERTEXT, 45 + 195*count bytes, then an optional wallet-meta section
@@ -33,9 +34,10 @@
 //!       (every field after wots_index is zero when pending == 0; the two
 //!        u64 are zero when figures == 0; spent_index + 1 == wots_index
 //!        when pending != 0)
-//!   wallet-meta section, version 5 only, omitted when empty (at most
-//!   [`MAX_META_SECTION`] bytes, so a metadata-free version-5 body is
-//!   byte-identical to a version-4 body):
+//!   wallet-meta section, version 5 only, present exactly when the wallet
+//!   metadata holds a name (at most [`MAX_META_SECTION`] bytes). An image
+//!   with no section is sealed as version 4, and its body is a version-4
+//!   body byte for byte:
 //!     meta_count u16, then that many entries sorted by name byte-ascending:
 //!       name_len u8 | name (printable ASCII, 1..=255 bytes)
 //!       | value_len u16 | value (opaque bytes, never interpreted)
@@ -71,19 +73,27 @@
 //!
 //! # Versions
 //!
-//! * **Version 5** is written and read. It adds one optional wallet-scoped
-//!   metadata section after the records (see the layout above). The section
-//!   rides the AEAD body, so it is encrypted by construction, and it is
-//!   omitted when empty, so a metadata-free version-5 body is byte-identical
-//!   to a version-4 body.
-//! * **Version 4** is read, with 195-byte records and no meta section. Its
-//!   body layout is version 5's body layout without the section. `open`
-//!   never rewrites the file; the next `commit` seals version 5 under the
-//!   next generation, so the nonce is fresh, and `Keystore::upgraded_from`
-//!   reports the upgrade. Older builds then refuse the file as a newer
-//!   version.
+//! * **Version 5** is written while the wallet metadata holds a name, and
+//!   read. It adds one wallet-scoped metadata section after the records
+//!   (see the layout above). The section rides the AEAD body, so it is
+//!   encrypted by construction.
+//! * **Version 4** is written whenever the wallet metadata is empty, and
+//!   read, with 195-byte records and no meta section. Its body layout is
+//!   version 5's without the section, so the version word says whether a
+//!   section follows the records: a store becomes version 5 only by storing
+//!   a name, and is version 4 again from the commit that removes its last
+//!   one. A build that reads version 4 and not 5 therefore opens every
+//!   store holding no wallet metadata. A version-5 image with no section,
+//!   which the first version-5 builds sealed for every store, is still read;
+//!   its next commit seals version 4.
 //! * **Version 3** is read, with 178-byte records and reservation figures
 //!   declared absent (`figures: None`); nothing else is reinterpreted.
+//!
+//! `open` never rewrites the file. The next `commit` seals version 4, or 5
+//! if the store then holds wallet metadata, under the next generation, so
+//! the nonce is fresh. When that raises the version, `Keystore::upgraded_from`
+//! reports the upgrade, and builds that read the old version and not the new
+//! one refuse the file as a newer version.
 //! * **Versions 1 and 2** are refused with `UnsupportedVersion`, not
 //!   upgraded. A v1 file lacks the first-key components and stream identity
 //!   an upgrade would need; a v2 file lacks the master seed, which only the
@@ -101,7 +111,10 @@
 //! Fixed widths make the image length a closed formula of `count`, so the
 //! parser bounds every read before it happens and never indexes. Zero
 //! padding, zero absent fields and tag order are enforced, so one state has
-//! exactly one image. Entropy (the salt and the nonce seed) enters only as
+//! exactly one image, with one exception that only an earlier build wrote:
+//! a version-5 image with no section, read as the metadata-free state it
+//! holds, whose next commit replaces it with that state's version-4 image.
+//! Entropy (the salt and the nonce seed) enters only as
 //! parameters, so the image is deterministic for fixed entropy and tests can
 //! pin its bytes.
 //!
@@ -132,14 +145,17 @@ use crate::error::{Error, Result};
 use crate::secret::Secret;
 
 pub(crate) const MAGIC: [u8; 8] = *b"MCMKSTOR";
-/// The version this build writes, and the newest it reads. It also reads
-/// [`V4_VERSION`] and [`V3_VERSION`]. `open` never rewrites an older image;
-/// the store's next commit re-seals it as [`VERSION`] (see the module's
+/// The newest version this build reads, and the version it writes for an
+/// image that carries a wallet-meta section; an image without one is
+/// written as [`V4_VERSION`]. It also reads [`V4_VERSION`] and
+/// [`V3_VERSION`]. `open` never rewrites an image; the store's next commit
+/// re-seals it under the word its metadata calls for (see the module's
 /// version list).
 pub(crate) const VERSION: u16 = 5;
 /// The version-4 word: [`VERSION`]'s record width and body layout without
-/// the wallet-meta section, which is what makes a metadata-free version-5
-/// body byte-identical to a version-4 body.
+/// the wallet-meta section. This build writes it for every image that
+/// carries no section, so a store holding no wallet metadata stays readable
+/// by a build that reads version 4 and not version 5.
 pub(crate) const V4_VERSION: u16 = 4;
 /// The version-3 word: 178-byte records and reservation figures declared
 /// absent (`figures: None`).
@@ -322,8 +338,8 @@ fn meta_section_len(meta: &WalletMeta) -> Option<usize> {
 }
 
 /// The canonical wallet-meta section bytes for `meta`, or `None` when the
-/// map is empty: the section is omitted, which is what keeps a
-/// metadata-free version-5 body byte-identical to a version-4 body. Entries
+/// map is empty: the section is omitted, and [`encode`] seals the image as
+/// version 4. Entries
 /// come out sorted by name byte-ascending, one entry per name -- the
 /// in-memory map is the truth, so duplicates and unsorted input cannot
 /// survive a rewrite.
@@ -410,8 +426,9 @@ pub(crate) fn body_len_at(version: u16, count: usize) -> Option<usize> {
 /// it never reallocates and leaves no unzeroed copy behind. The caller
 /// builds from a `BTreeMap`, so order and uniqueness hold; they are checked
 /// anyway, because a wrong image is a corrupt store. The meta section is
-/// omitted when `meta` is empty, so a metadata-free version-5 body is
-/// byte-identical to a version-4 body.
+/// omitted when `meta` is empty, and the image is then sealed under
+/// [`V4_VERSION`], whose body it is byte for byte; with a section it is
+/// sealed under [`VERSION`].
 ///
 /// # Errors
 ///
@@ -460,10 +477,15 @@ pub(crate) fn encode(
             offset: 0,
         })?;
     let kdf = kdf.checked()?;
+    // The version word says whether a wallet-meta section follows the
+    // records: 5 with one, 4 without. A store that holds no metadata so
+    // stays readable by a build that reads version 4 and not 5, and the two
+    // bodies are otherwise one layout.
+    let version = if meta_bytes.is_some() { VERSION } else { V4_VERSION };
     // The plaintext header, which is also the AAD.
     let mut image: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(len));
     image.extend_from_slice(&MAGIC);
-    image.extend_from_slice(&VERSION.to_le_bytes());
+    image.extend_from_slice(&version.to_le_bytes());
     image.push(crypt::KDF_ARGON2ID_V13);
     image.extend_from_slice(&kdf.m_cost_kib.to_le_bytes());
     image.extend_from_slice(&kdf.t_cost.to_le_bytes());
@@ -593,8 +615,7 @@ pub(crate) fn encode(
         }
     }
     // The wallet-scoped metadata, after the records. `None` when the map is
-    // empty, which is what keeps a metadata-free version-5 body
-    // byte-identical to a version-4 body.
+    // empty, and the image is then the version-4 image of this state.
     if let Some(section) = meta_bytes {
         image.extend_from_slice(&section);
     }
@@ -663,8 +684,9 @@ impl<'a> Cursor<'a> {
 /// An image split into its regions, with the header already parsed and
 /// bounded.
 pub(crate) struct Framed<'a> {
-    /// The file's version word: [`VERSION`] or [`V3_VERSION`]. The body
-    /// parser takes its record width from it.
+    /// The file's version word: [`VERSION`], [`V4_VERSION`] or
+    /// [`V3_VERSION`]. The body parser takes its record width from it, and
+    /// only [`VERSION`] may carry a wallet-meta section.
     pub(crate) version: u16,
     pub(crate) header: Header,
     /// The plaintext header bytes, verbatim, which are also the AAD.
@@ -729,8 +751,8 @@ pub(crate) struct Header {
 /// value before trusting it.
 ///
 /// Checks the length, then the magic, then the version, then the rest.
-/// [`VERSION`] and [`V3_VERSION`] are accepted; their headers share one
-/// layout.
+/// [`VERSION`], [`V4_VERSION`] and [`V3_VERSION`] are accepted; their
+/// headers share one layout.
 ///
 /// # Errors
 ///
@@ -1269,7 +1291,8 @@ mod tests {
     fn expected_header(nonce: &[u8; crypt::NONCE_LEN]) -> Vec<u8> {
         let mut h: Vec<u8> = Vec::new();
         h.extend_from_slice(b"MCMKSTOR");
-        h.extend_from_slice(&5u16.to_le_bytes());
+        // The version-4 word: the image carries no wallet-meta section.
+        h.extend_from_slice(&4u16.to_le_bytes());
         h.push(1); // kdf id: Argon2id v0x13
         h.extend_from_slice(&65536u32.to_le_bytes());
         h.extend_from_slice(&3u32.to_le_bytes());
@@ -2374,6 +2397,31 @@ mod tests {
 
     /// [`reseal`] under a given key.
     fn reseal_with(key: &[u8; crypt::KEY_LEN], image: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        reseal_as(key, None, image, edit)
+    }
+
+    /// [`reseal`], sealed under the version-5 word: what a version-5 writer
+    /// seals over a body whose section the edit appends. The encoder writes
+    /// the version-5 word only over a section, so the metadata-free images
+    /// these tests edit carry the version-4 word, under which the same
+    /// section is refused
+    /// (`a_version_3_or_4_image_with_bytes_after_its_records_is_refused`).
+    // Not under Miri: its callers are gated out under Miri.
+    #[cfg(not(miri))]
+    fn reseal_v5(image: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        reseal_as(test_key(), Some(VERSION), image, edit)
+    }
+
+    /// [`reseal_with`], with the header's version word replaced by `version`
+    /// when one is given. The word is part of the AAD, so the image is opened
+    /// under the header it was sealed with and sealed again under the new
+    /// one.
+    fn reseal_as(
+        key: &[u8; crypt::KEY_LEN],
+        version: Option<u16>,
+        image: &[u8],
+        edit: impl FnOnce(&mut Vec<u8>),
+    ) -> Vec<u8> {
         let f = read_header(image).expect("header");
         let aad = f.aad.to_vec();
         let mut plain: Zeroizing<Vec<u8>> = Zeroizing::new(f.ciphertext.to_vec());
@@ -2381,8 +2429,12 @@ mod tests {
         // A copy of decrypted plaintext, so it is `Zeroizing` too.
         let mut edited: Zeroizing<Vec<u8>> = Zeroizing::new(plain.to_vec());
         edit(&mut edited);
-        let new_tag = crypt::seal(key, &f.header.nonce, &aad, &mut edited).expect("seal");
-        let mut out = aad;
+        let mut header = aad;
+        if let Some(version) = version {
+            header[8..10].copy_from_slice(&version.to_le_bytes());
+        }
+        let new_tag = crypt::seal(key, &f.header.nonce, &header, &mut edited).expect("seal");
+        let mut out = header;
         out.extend_from_slice(&edited);
         out.extend_from_slice(&new_tag);
         out
@@ -2693,28 +2745,97 @@ mod tests {
         plain
     }
 
-    /// A metadata-free version-5 body is byte-identical to a version-4 body.
+    /// The version word says whether a wallet-meta section follows the
+    /// records: an image with no metadata is a version-4 image, word and
+    /// body, and only a section makes it version 5.
     ///
     /// `expected_body` is assembled by hand to the version-4 layout, the
     /// layout `testdata/keystore_v4_snapshot.bin` records. With an empty meta
-    /// map the section is omitted, so the encoder's decrypted body must equal
-    /// it byte for byte and the image can differ from a version-4 image only
-    /// in the version word: the format change costs a metadata-free store
-    /// nothing.
+    /// map the encoder seals the version-4 word over exactly that body, so a
+    /// store holding no metadata stays readable by a build that reads version
+    /// 4 and not 5: the format change costs such a store nothing. With one
+    /// name the word is 5, over the same records followed by the section.
     #[cfg(not(miri))]
     #[test]
-    fn a_metadata_free_v5_body_is_byte_identical_to_a_v4_body() {
+    fn a_metadata_free_image_is_a_version_4_image_and_a_section_makes_it_5() {
         let accts = two_accounts();
         let image = seal_at(&refs(&accts), 1);
-        assert_eq!(u16::from_le_bytes([image[8], image[9]]), VERSION, "not a version-5 image");
+        assert_eq!(
+            u16::from_le_bytes([image[8], image[9]]),
+            V4_VERSION,
+            "a metadata-free image was not sealed as version 4: a build that reads version 4 and \
+             not 5 would refuse every store that holds no wallet metadata"
+        );
         // The body, byte for byte, against the version-4 layout.
         assert_eq!(
             plaintext_of(&image)[..],
             expected_body(1)[..],
-            "a metadata-free version-5 body is not byte-identical to the version-4 body layout; \
-             every version-4 store's body would change shape on its next commit"
+            "a metadata-free body is not byte-identical to the version-4 body layout; every \
+             version-4 store's body would change shape on its next commit"
         );
-        println!("  byte identity: a metadata-free v5 body equals the v4 body layout byte for byte under fixed entropy");
+        // One name: the version-5 word, over the same records and the section.
+        let with_meta = seal_meta_at(&refs(&accts), 1, &meta_map(&[("a", b"v")]));
+        assert_eq!(
+            u16::from_le_bytes([with_meta[8], with_meta[9]]),
+            VERSION,
+            "an image carrying a wallet-meta section was not sealed as version 5"
+        );
+        assert_eq!(
+            plaintext_of(&with_meta)[..],
+            [&expected_body(1)[..], &meta_section_bytes(&[(b"a", b"v")])[..]].concat()[..],
+            "an image with one name is not the version-4 body followed by its section"
+        );
+        println!(
+            "  version word: a metadata-free image is version 4 with the v4 body layout byte for \
+             byte; one name makes it version 5 over the same records and the section"
+        );
+    }
+
+    /// Versions 3 and 4 carry no wallet-meta section: a version-3 or
+    /// version-4 image with bytes after its records is refused as a length
+    /// mismatch, even when the bytes are a well-formed section and the image
+    /// is authenticated under its own version word.
+    ///
+    /// Each image is re-sealed under its own key and word with one section
+    /// appended: the metadata-free image the encoder seals as version 4, and
+    /// the captured version-3 reservation. Control: the same section after
+    /// the same version-4 body, sealed under the version-5 word, reads as
+    /// that name. The version word alone decides whether a section may
+    /// follow the records, so no state has a second image under the version-4
+    /// word.
+    #[cfg(not(miri))]
+    #[test]
+    fn a_version_3_or_4_image_with_bytes_after_its_records_is_refused() {
+        let section = meta_section_bytes(&[(b"app.example.labels", b"x")]);
+        let append = |p: &mut Vec<u8>| p.extend_from_slice(&section);
+        let v4 = good_image();
+        assert_eq!(u16::from_le_bytes([v4[8], v4[9]]), V4_VERSION, "premise: the metadata-free image is version 4");
+        let v4_with_section = reseal(v4, append);
+        assert!(
+            matches!(
+                parse_with_key(&v4_with_section, test_key()),
+                Err(Error::Corrupt { what: "image length disagrees with count", .. })
+            ),
+            "a version-4 image carrying bytes after its records was not refused as a length \
+             mismatch: the parser takes a section that only version 5 may carry"
+        );
+        assert_eq!(u16::from_le_bytes([V3_RESERVED_SNAPSHOT[8], V3_RESERVED_SNAPSHOT[9]]), V3_VERSION);
+        let v3_with_section = reseal_with(captured_key(), V3_RESERVED_SNAPSHOT, append);
+        assert!(
+            matches!(
+                parse_with_key(&v3_with_section, captured_key()),
+                Err(Error::Corrupt { what: "image length disagrees with count", .. })
+            ),
+            "a version-3 image carrying bytes after its records was not refused as a length mismatch"
+        );
+        // Control: the same bytes after the same body under the version-5 word.
+        let v5 = reseal_v5(v4, append);
+        let parsed = parse_with_key(&v5, test_key()).expect("the section under the version-5 word must parse");
+        assert_eq!(parsed.meta, meta_map(&[("app.example.labels", b"x")]), "the control did not read its section");
+        println!(
+            "  versions 3 and 4: a section after the records is refused as a length mismatch under \
+             each word; the same bytes under the version-5 word read as the name"
+        );
     }
 
     /// The meta section's known answer: the encoder's decrypted body matches
@@ -2779,7 +2900,7 @@ mod tests {
         // The section: "dup" twice, then "solo". Unsorted and duplicated --
         // neither is canonical, and both must be tolerated on read.
         let section = meta_section_bytes(&[(b"dup", b"first"), (b"solo", b"s"), (b"dup", b"second")]);
-        let image = reseal(&good, |p| {
+        let image = reseal_v5(&good, |p| {
             p.truncate(base.len());
             p.extend_from_slice(&section);
         });
@@ -2827,7 +2948,7 @@ mod tests {
         let base = plaintext_of(&good);
         let section = meta_section_bytes(&[(b"k", &[0u8; 65532])]);
         assert_eq!(section.len(), MAX_META_SECTION + 2, "the oversized section is not the size under test");
-        let over = reseal(&good, |p| {
+        let over = reseal_v5(&good, |p| {
             p.truncate(base.len());
             p.extend_from_slice(&section);
         });
@@ -2846,7 +2967,7 @@ mod tests {
         // map re-encodes to the same bytes.
         let section = meta_section_bytes(&[(b"k", &[0u8; 65530])]);
         assert_eq!(section.len(), MAX_META_SECTION, "the boundary section is not the size under test");
-        let at_cap = reseal(&good, |p| {
+        let at_cap = reseal_v5(&good, |p| {
             p.truncate(base.len());
             p.extend_from_slice(&section);
         });
@@ -2868,7 +2989,7 @@ mod tests {
         let good = seal_at(&refs(&accts), 1);
         let base = plaintext_of(&good);
         let with_section = |section: &[u8]| {
-            reseal(&good, |p| {
+            reseal_v5(&good, |p| {
                 p.truncate(base.len());
                 p.extend_from_slice(section);
             })
@@ -2927,7 +3048,7 @@ mod tests {
         // The section declares one entry (2 count + 1 name_len + 1 name +
         // 2 value_len + 1 value = 7 bytes) and carries one byte past it.
         let section = meta_section_bytes(&[(b"a", b"v")]);
-        let dirty = reseal(&good, |p| {
+        let dirty = reseal_v5(&good, |p| {
             p.truncate(body_len);
             p.extend_from_slice(&section);
             p.push(0);

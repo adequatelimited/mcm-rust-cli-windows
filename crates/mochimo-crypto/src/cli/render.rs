@@ -11,8 +11,8 @@
 //! store's format-version change from where the store was open.
 
 use super::outcome::{
-    AccountLine, Decided, Outcome, Shipped, StakeInfoPage, StakingContext, StakingRefusal, StakingShipped, Upgraded,
-    ValidatorShipped,
+    AccountLine, Decided, Outcome, Shipped, StakeInfoPage, StakingContext, StakingRefusal, StakingShipped, Upgrade,
+    Upgraded, ValidatorShipped,
 };
 use super::{
     cannot_render, destination, hex_bytes, no_such_account, reservation_lines, state_of, Code,
@@ -22,16 +22,19 @@ use crate::addr::Tag;
 use crate::recon::AccountStatus;
 use crate::wallet::AwaitingBalance;
 
-/// The note shown when the command upgraded the store's format version.
+/// The note shown when the command raised the store's format version. It
+/// names the version written, and says that an older build will no longer
+/// open the store only for a version higher than the one found, the only
+/// change [`Upgraded`] carries.
 fn upgrade(upgraded: Upgraded) -> String {
     match upgraded {
-        Some(from) => format!(
-            "\n\nThis store was written in format version {} by this command (it was version {from} \
-             until now). An older build of this wallet will no longer open \
-             it; this build and later ones do. Nothing was retyped and nothing needs to be.",
-            crate::keystore::format::VERSION
+        Some(Upgrade { from, to }) if to > from => format!(
+            "\n\nThis store was written in format version {to} by this command (it was version \
+             {from} until now). An older build of this wallet, one that reads version {from} and \
+             not {to}, will no longer open it; this build and later ones do. Nothing was retyped \
+             and nothing needs to be."
         ),
-        None => String::new(),
+        _ => String::new(),
     }
 }
 

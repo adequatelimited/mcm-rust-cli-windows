@@ -33,16 +33,30 @@ pub struct AccountLine {
     pub status: AccountStatus,
 }
 
-/// What the store said about its own format version: `Some(from)` when this
-/// invocation rewrote an older version in place.
+/// What the store said about its own format version: `Some` when this
+/// invocation rewrote the store in a higher version than the one it found.
 ///
-/// A version-3 or 4 store is re-sealed as version 5 by its first commit, after
-/// which older builds can no longer read it, so the command that made the
-/// change reports it. `None` for every store that was not rewritten under
-/// this handle, including any store opened only by a read-only command.
+/// A commit seals version 4, or version 5 while the store holds wallet
+/// metadata, so a version-3 store's first commit raises its version, and so
+/// does storing the first name in a version-4 one. A build that reads the
+/// old version and not the new one can no longer open the store after that,
+/// so the command that made the change reports it. `None` for every store
+/// whose version this handle did not raise: a store opened only by a
+/// read-only command, a commit that wrote the version it found, and a commit
+/// that wrote a lower one (the last name removed), which every build that
+/// opened the store before still opens.
 ///
 /// Read while the store is open, since the renderer does not hold it.
-pub type Upgraded = Option<u16>;
+pub type Upgraded = Option<Upgrade>;
+
+/// A store's format version raised by one invocation: the version it had
+/// when the invocation opened it, and the higher version the invocation
+/// wrote (`Keystore::upgraded_from` and `Keystore::format_version`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Upgrade {
+    pub from: u16,
+    pub to: u16,
+}
 
 /// A spend that was signed and written to the socket, and what the socket
 /// said.

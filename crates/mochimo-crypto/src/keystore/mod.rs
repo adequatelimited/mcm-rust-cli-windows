@@ -139,14 +139,18 @@
 //! commits the directory entry a rename writes. A commit writes the slot file
 //! not holding the newest image, in place, and flushes it with
 //! `FlushFileBuffers` before [`Durable`] is minted; `open` takes the newer of
-//! the two intact images. A power cut can undo only a write not yet flushed,
-//! which no receipt attests, and cannot bring back a state older than one a
-//! receipt attested. That a returned flush is on the device rests on
-//! Microsoft's documentation and the device, as `fsync` does on Unix
-//! (`medium` cites the pages). On a Windows runner the same instrument drives
-//! kills at syscall boundaries and writes torn in any mix of sectors, in tests
-//! with the same names as the Unix ones. The store directory's own entry in
-//! its parent is not flushed on Windows (see above).
+//! the two intact images. A commit whose image carries a lower version word
+//! than the one it supersedes then makes the superseded slot vacant, flushed
+//! too, so that an older build does not meet a version it cannot read beside
+//! the newest image (`Keystore::write_slots`). A power cut can undo only a
+//! write not yet flushed, which no receipt attests, and cannot bring back a
+//! state older than one a receipt attested. That a returned flush is on the
+//! device rests on Microsoft's documentation and the device, as `fsync` does
+//! on Unix (`medium` cites the pages). On a Windows runner the same
+//! instrument drives kills at syscall boundaries and writes torn in any mix
+//! of sectors, in tests with the same names as the Unix ones. The store
+//! directory's own entry in its parent is not flushed on Windows (see
+//! above).
 
 // The keystore's storage guarantees rest on Unix's rename(2), directory fsync
 // and flock(2), and on Windows' two slot files flushed in place with
@@ -269,11 +273,11 @@ pub struct Keystore<M: Medium = Disk> {
     /// The store key and its derivation inputs. Derived once at open, because
     /// Argon2id costs about seventy milliseconds per derivation.
     crypto: StoreCrypto,
-    /// The format version the snapshot had when this handle opened it
-    /// (`format::VERSION` for a store this handle created), and the version
-    /// on disk now. Every commit seals `format::VERSION`, so the two differ
-    /// once this handle has rewritten an older store; `open` never writes.
-    /// See [`Keystore::upgraded_from`].
+    /// The format version the snapshot had when this handle opened it (for
+    /// a store this handle created, the version `create` wrote), and the
+    /// version of the image on disk now, which is the one the last commit
+    /// sealed: 4 while the wallet metadata is empty, 5 while it holds a
+    /// name. `open` never writes. See [`Keystore::upgraded_from`].
     opened_version: u16,
     on_disk_version: u16,
     /// On Windows, the two slot files and what this handle knows of them.
@@ -287,10 +291,12 @@ struct Slots {
     /// Slot 0 and slot 1, held for the handle's life and shared for reading
     /// alone (`perms::open_slot`); `None` for a slot file not there yet.
     held: [Option<File>; 2],
-    /// The slot holding the newest image, which no commit writes, and which
-    /// is on the device: `open` flushes it before the handle exists, and a
-    /// commit flushes what it writes before that becomes the newest. `None`
-    /// only inside `create`, before its commit.
+    /// The slot holding the newest image, which is on the device: `open`
+    /// flushes it before the handle exists, and a commit flushes what it
+    /// writes before that becomes the newest. A commit writes it only after
+    /// the other slot holds the new image, flushed, and only to make it
+    /// vacant, when that image lowered the version word. `None` only inside
+    /// `create`, before its commit.
     newest: Option<usize>,
     /// Whether slot 0 has yet to become a frame: it holds a store in the
     /// rename layout, or nothing yet. Until it is one, a build that reads
@@ -543,12 +549,17 @@ impl<M: Medium> Keystore<M> {
                 salt: init.salt,
                 nonce_seed: init.nonce_seed,
             },
-            opened_version: format::VERSION,
-            on_disk_version: format::VERSION,
+            opened_version: format::V4_VERSION,
+            on_disk_version: format::V4_VERSION,
             #[cfg(windows)]
             slots: Slots::fresh(),
         };
         let image = ks.seal(&[], 0, &ks.meta)?;
+        // The handle starts at the version its first image carries, so a
+        // store it created reports no crossing it did not make.
+        let version = format::read_header(&image)?.version;
+        ks.opened_version = version;
+        ks.on_disk_version = version;
         // Flush `dir`'s entry in its parent before the first commit, whether
         // or not this call created `dir`. A failure refuses `create`. On
         // Windows the medium's `fsync_parent` flushes nothing, as Win32
@@ -816,11 +827,28 @@ impl<M: Medium> Keystore<M> {
     }
 
     /// The format version this handle opened, once a commit under this
-    /// handle has rewritten the store in the current version. `None` for a
-    /// store created by this build, a current-version store, or an older
-    /// store not yet written (`open` never rewrites).
+    /// handle has rewritten the store in a higher version: one that a build
+    /// reading only the opened version cannot open. A commit seals version 4
+    /// while the wallet metadata is empty and version 5 while it holds a
+    /// name, so this is `Some(3)` after any commit to a version-3 store and
+    /// `Some(4)` once a name is stored in a version-4 one.
+    ///
+    /// `None` for a store this handle created (`create` writes version 4 and
+    /// reports it as opened), a store not yet written (`open` never
+    /// rewrites), a commit that wrote the version opened, and a commit that
+    /// wrote a lower one (the last name removed from a version-5 store),
+    /// which every build that opened the store before still opens. The
+    /// version on disk now is [`Keystore::format_version`].
     pub fn upgraded_from(&self) -> Option<u16> {
-        (self.opened_version != self.on_disk_version).then_some(self.opened_version)
+        (self.on_disk_version > self.opened_version).then_some(self.opened_version)
+    }
+
+    /// The format version of the image on disk now: the one `open` read, or
+    /// `create` wrote, until a commit under this handle seals another. It
+    /// moves both ways: a commit seals version 5 while the wallet metadata
+    /// holds a name and version 4 while it holds none.
+    pub fn format_version(&self) -> u16 {
+        self.on_disk_version
     }
 
     /// The stored identity of this account's key stream (the rotation-0
@@ -919,22 +947,32 @@ impl<M: Medium> Keystore<M> {
     /// Windows the steps are the slot writes in `Keystore::write_slots`,
     /// which return into the same arms.
     fn commit(&mut self, image: &[u8]) -> Result<Durable> {
+        // The version the image was sealed under: 4 without wallet metadata,
+        // 5 with it. Read before anything is written; an image whose header
+        // does not read is refused through the same arm as a failed step.
+        let sealed = format::read_header(image).map(|framed| framed.version);
         #[cfg(windows)]
         let dir = self.dir.clone();
         #[cfg(windows)]
-        let outcome = self.write_slots(&dir, image);
+        let outcome = sealed.and_then(|version| {
+            let lower = version < self.on_disk_version;
+            self.write_slots(&dir, image, lower).map(|()| version)
+        });
         #[cfg(unix)]
-        let outcome = (|| -> Result<()> {
+        let outcome = sealed.and_then(|version| {
             let written = self.medium.write_temp(&self.directory, image)?;
             let synced = self.medium.fsync_file(written)?;
             let renamed = self.medium.rename(synced, &self.directory)?;
-            self.medium.fsync_dir(renamed, &self.directory)
-        })();
+            self.medium.fsync_dir(renamed, &self.directory)?;
+            Ok(version)
+        });
         match outcome {
-            Ok(()) => {
-                // Every image this handle seals is `format::VERSION`, so an
-                // older store is upgraded by its first commit.
-                self.on_disk_version = format::VERSION;
+            Ok(version) => {
+                // The image on disk is now the one just sealed, whichever way
+                // its version moved: an older store is upgraded by its first
+                // commit, and a store whose last wallet-metadata name was
+                // removed is version 4 again.
+                self.on_disk_version = version;
                 Ok(Durable(()))
             }
             Err(e) => {
@@ -958,16 +996,39 @@ impl<M: Medium> Keystore<M> {
     /// When neither slot holds anything yet (`create`), the image goes to
     /// slot 1 and slot 0 is made vacant after it, so an existing
     /// `accounts.mks` means an image is on the device.
+    ///
+    /// `lower` says the image carries a lower version word than the newest
+    /// one, which it supersedes: version 4 after the last wallet-metadata
+    /// name is removed from a version-5 store. The superseded image would
+    /// otherwise stay intact in the other slot, and a build that reads
+    /// version 4 and not 5 refuses a store whose slots hold any intact image
+    /// of a version it does not read, whichever is newer. So, once the new
+    /// slot is flushed, the superseded slot is overwritten with the vacant
+    /// frame and flushed, in the order the plain image above is overwritten.
+    /// A crash between the two flushes leaves the new image the newest and
+    /// the superseded one beside it: this build opens the new image, and a
+    /// build that does not read the superseded version refuses the store
+    /// until the next commit overwrites that slot.
     #[cfg(windows)]
-    fn write_slots(&mut self, dir: &Path, image: &[u8]) -> Result<()> {
+    fn write_slots(&mut self, dir: &Path, image: &[u8], lower: bool) -> Result<()> {
         let target = if self.slots.newest == Some(1) { 0 } else { 1 };
         let framed = slots::frame(image)?;
         let written = self.medium.write_slot(dir, target, &mut self.slots.held[target], &framed)?;
         let _flushed = self.medium.flush_slot(written)?;
-        if target == 1 && self.slots.vacate {
+        let made_vacant = target == 1 && self.slots.vacate;
+        if made_vacant {
             let vacant = slots::frame(&[])?;
             let written = self.medium.write_slot(dir, 0, &mut self.slots.held[0], &vacant)?;
             let _flushed = self.medium.flush_slot(written)?;
+        }
+        // The superseded image is in the slot that held the newest one,
+        // unless the step above has just made that slot vacant.
+        if lower && !made_vacant {
+            if let Some(superseded) = self.slots.newest {
+                let vacant = slots::frame(&[])?;
+                let written = self.medium.write_slot(dir, superseded, &mut self.slots.held[superseded], &vacant)?;
+                let _flushed = self.medium.flush_slot(written)?;
+            }
         }
         self.slots.vacate = false;
         self.slots.newest = Some(target);
@@ -1311,6 +1372,12 @@ impl<M: Medium> Keystore<M> {
     /// verbatim through its commits. A name is printable ASCII,
     /// [`format::META_NAME_MIN`]..=[`format::META_NAME_MAX`] bytes.
     ///
+    /// The first name stored in a store with no metadata crosses the
+    /// format version: the store is sealed as version 5 from this commit on,
+    /// and a build that reads version 4 and not 5 refuses it until the last
+    /// name is removed again ([`Keystore::remove_wallet_meta`]).
+    /// [`Keystore::upgraded_from`] reports the crossing.
+    ///
     /// # Errors
     ///
     /// [`Error::Range`] for a name outside the rule, naming the length or
@@ -1343,6 +1410,11 @@ impl<M: Medium> Keystore<M> {
     /// Removing an absent but rule-conforming name succeeds and does nothing:
     /// nothing changed, so there is no commit and the generation does not
     /// move.
+    ///
+    /// Removing the last name seals the store as version 4 again, which
+    /// every build that reads version 4 opens. On Windows the commit also
+    /// makes the slot holding the version-5 image it supersedes vacant (see
+    /// `Keystore::write_slots`).
     ///
     /// # Errors
     ///

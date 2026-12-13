@@ -154,16 +154,12 @@ fn adopt_master_refuses_to_replace_a_seed_and_leaves_the_store_untouched() {
 ///
 /// 1. The v3 file opens through `Keystore::open` with the master and account
 ///    0 as written, and `open` does not rewrite it.
-/// 2. The same calls reproduce the v4 file byte for byte, apart from the
-///    version word and the AEAD tag that authenticates it: this build writes
-///    version 5, the version word is part of the AAD, so the tag over the
-///    same body differs with it. The ciphertext (a stream cipher over an
-///    identical plaintext and nonce), the header around the version word and
-///    the decrypted body all agree, which covers the sealed path including
-///    `nonce_for`.
-/// 3. The opened v3 store and the fresh v5 store agree on master, account,
+/// 2. The same calls reproduce the v4 file byte for byte, version word and
+///    AEAD tag included: a store holding no wallet metadata is written as
+///    version 4, so this covers the whole sealed path including `nonce_for`.
+/// 3. The opened v3 store and the fresh v4 store agree on master, account,
 ///    index, reservation, retained block and generation.
-/// 4. The first write re-seals the v3 store as version 5, the handle reports
+/// 4. The first write re-seals the v3 store as version 4, the handle reports
 ///    the upgrade from 3, and a reopen reads it.
 ///
 /// This checks compatibility, not correctness (see
@@ -242,10 +238,8 @@ fn a_store_sealed_by_an_earlier_build_opens_and_is_reproduced_byte_for_byte() {
         "open re-sealed the version-3 snapshot; the read path must not write"
     );
 
-    // 2: this build writes the same bytes as the v4 file, apart from the
-    // version word (now 5) and the AEAD tag, which the version word
-    // authenticates. The ciphertext itself must agree byte for byte, because
-    // the plaintext and the nonce do.
+    // 2: this build writes the same bytes as the v4 file: a store holding
+    // no wallet metadata is sealed as version 4.
     let dir2 = ScratchDir::new("v4-pinned-recreate");
     {
         let mut ks = Keystore::create(
@@ -263,31 +257,21 @@ fn a_store_sealed_by_an_earlier_build_opens_and_is_reproduced_byte_for_byte() {
     }
     let fresh = dir2.snapshot_bytes_under(PASSWORD);
     assert_eq!(
+        u16::from_le_bytes([fresh[8], fresh[9]]),
+        V4_VERSION,
+        "a store holding no wallet metadata was not written as version {V4_VERSION}: a build \
+         that reads version 4 and not 5 would refuse it"
+    );
+    let first_difference = fresh.iter().zip(V4_IMAGE.iter()).position(|(a, b)| a != b);
+    assert!(
+        fresh.len() == V4_IMAGE.len() && first_difference.is_none(),
+        "this build does not reproduce, byte for byte, the version-4 store its own earlier build \
+         sealed under the same password, salt, nonce seed and master at Kdf::RECOMMENDED: {} \
+         bytes against {}, first difference at byte {:?}. The sealed path moved -- derive_key, \
+         nonce_for, encode or the AEAD. Do NOT re-capture the file to make this green",
         fresh.len(),
         V4_IMAGE.len(),
-        "this build's store is not the version-4 pin's length: the layout of a metadata-free \
-         store changed, which the byte-identity rule forbids"
-    );
-    assert_eq!(&fresh[..8], &V4_IMAGE[..8], "the magic moved");
-    assert_eq!(
-        u16::from_le_bytes([fresh[8], fresh[9]]),
-        VERSION,
-        "the fresh image does not name version {VERSION}"
-    );
-    assert_eq!(
-        &fresh[10..fresh.len() - TRAILER],
-        &V4_IMAGE[10..V4_IMAGE.len() - TRAILER],
-        "this build does not reproduce, byte for byte, the version-4 store its own earlier build \
-         sealed under the same password, salt, nonce seed and master at Kdf::RECOMMENDED. The \
-         header around the version word and the whole ciphertext must agree -- the sealed path \
-         moved (derive_key, nonce_for, encode or the AEAD). Do NOT re-capture the file to make \
-         this green"
-    );
-    assert_ne!(
-        &fresh[fresh.len() - TRAILER..],
-        &V4_IMAGE[V4_IMAGE.len() - TRAILER..],
-        "the AEAD tag is identical under a different AAD: the version word is no longer \
-         authenticated, so a forged version word would not fail the tag"
+        first_difference
     );
 
     // 3: the opened v3 store and the fresh v4 store hold the same state.
@@ -315,9 +299,10 @@ fn a_store_sealed_by_an_earlier_build_opens_and_is_reproduced_byte_for_byte() {
         Some(V3_VERSION),
         "the handle does not report the crossing after the first write"
     );
+    assert_eq!(a.format_version(), V4_VERSION, "the handle does not report the version it wrote");
     drop(a);
     let crossed = read_snapshot(&dir);
-    assert_eq!(u16::from_le_bytes([crossed[8], crossed[9]]), VERSION, "the first write did not re-seal the store as version 4");
+    assert_eq!(u16::from_le_bytes([crossed[8], crossed[9]]), V4_VERSION, "the first write did not re-seal the store as version 4");
     assert_eq!(crossed.len(), HEADER + BODY_HEADER + 2 * RECORD + TRAILER, "the re-sealed store is not two version-4 records long");
     // Opened directly: `reopen` uses the harness password, not this one.
     let again = Keystore::open(dir.path(), &unlock).unwrap_or_else(|e| panic!("the re-sealed store does not reopen: {e}"));
@@ -326,7 +311,7 @@ fn a_store_sealed_by_an_earlier_build_opens_and_is_reproduced_byte_for_byte() {
     println!(
         "  pinned images: v3 ({} bytes) opens under its password with master and account 0 intact \
          and is left on disk as written; v4 ({} bytes) is reproduced byte for byte; the two agree on \
-         state; the v3 store's first write re-seals it as version {VERSION}",
+         state; the v3 store's first write re-seals it as version {V4_VERSION}",
         V3_IMAGE.len(),
         V4_IMAGE.len()
     );
@@ -413,7 +398,7 @@ fn a_version_3_reservation_is_read_with_its_figures_absent_and_still_resigns() {
     assert_eq!(live.settled, Some(migrated_block), "memory: the settled block was not retained with its figures absent");
     drop(ks);
     let after = read_snapshot(&dir);
-    assert_eq!(u16::from_le_bytes([after[8], after[9]]), VERSION, "the first write did not re-seal the store as version 4");
+    assert_eq!(u16::from_le_bytes([after[8], after[9]]), V4_VERSION, "the first write did not re-seal the store as version 4");
     assert_eq!(after.len(), HEADER + BODY_HEADER + RECORD + TRAILER, "one version-4 record");
     let ks = reopen("v3 reserved reopened", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
     let disk = ks.view(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
@@ -422,7 +407,7 @@ fn a_version_3_reservation_is_read_with_its_figures_absent_and_still_resigns() {
     assert_eq!(ks.upgraded_from(), None, "a store opened at version 4 reports a crossing");
     println!(
         "  version-3 reservation capture: {} bytes read with figures absent, the reserved key re-signs \
-         byte-identically to a fresh version-4 store, and the first write re-seals as version {VERSION} \
+         byte-identically to a fresh version-4 store, and the first write re-seals as version {V4_VERSION} \
          with the block retained",
         IMAGE.len()
     );
@@ -440,62 +425,91 @@ fn meta_section_len(entries: &[(&str, &[u8])]) -> usize {
     2 + entries.iter().map(|(n, v)| 1 + n.len() + 2 + v.len()).sum::<usize>()
 }
 
-/// The captured version-5 stores open and this build reproduces them byte
-/// for byte.
+/// The version word of every image a build opening the store meets, in slot
+/// order: on Windows each slot file holding an intact frame around an image
+/// (a vacant or torn frame holds none, and a slot that is not a frame is a
+/// plain image in the rename layout), on Unix the snapshot.
 ///
-/// `testdata/keystore_v5_snapshot.bin` is the v4 pin's exact recipe under
-/// this build's version word: same password, salt, nonce seed, master, calls
-/// and KDF point. Its header around the version word and its whole
-/// ciphertext agree with the v4 capture byte for byte; only the version word
-/// and the AEAD tag differ, because the version word is the AAD. This is the
-/// on-disk form of the byte-identity rule: a metadata-free v5 body is a v4
-/// body.
+/// A build that reads versions 3 and 4 alone reads the header of every
+/// intact image before it compares generations, so it opens the store only
+/// if every word here is one it reads, whichever image is the newest. The
+/// frame is checked here as `slots` checks it -- the magic, the length and
+/// the SHA3-256 over every byte before the check -- so a torn slot, which
+/// such a build also skips, is not counted.
+#[cfg(windows)]
+fn version_words_on_disk(dir: &ScratchDir) -> Vec<u16> {
+    const OVERHEAD: usize = 46;
+    let mut words = Vec::new();
+    for name in ["accounts.mks", "accounts.mks.1"] {
+        let bytes = match std::fs::read(dir.path().join(name)) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => panic!("read {name} in {}: {e}", dir.path().display()),
+        };
+        if !bytes.starts_with(b"MCMKSLOT") {
+            if bytes.len() >= 10 {
+                words.push(u16::from_le_bytes([bytes[8], bytes[9]]));
+            }
+            continue;
+        }
+        let declared = bytes.get(10..14).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
+        let intact = declared.is_some_and(|len| bytes.len() == OVERHEAD + len)
+            && mochimo_crypto::backend::native::sha3_256(&bytes[..bytes.len() - 32])[..] == bytes[bytes.len() - 32..];
+        if intact && bytes.len() > OVERHEAD {
+            words.push(u16::from_le_bytes([bytes[14 + 8], bytes[14 + 9]]));
+        }
+    }
+    words
+}
+
+/// The Unix form of the helper above: the one snapshot's version word.
+#[cfg(unix)]
+fn version_words_on_disk(dir: &ScratchDir) -> Vec<u16> {
+    let bytes = dir.snapshot_bytes();
+    vec![u16::from_le_bytes([bytes[8], bytes[9]])]
+}
+
+/// The captured version-5 stores open; the one with metadata is reproduced
+/// byte for byte, and the metadata-free one is re-sealed as version 4 by its
+/// first commit.
+///
+/// `testdata/keystore_v5_snapshot.bin` is the v4 pin's exact recipe as the
+/// first version-5 builds sealed it, under the version-5 word with no
+/// section: same password, salt, nonce seed, master, calls and KDF point.
+/// Its header around the version word and its whole ciphertext agree with
+/// the v4 capture byte for byte; only the version word and the AEAD tag
+/// differ, because the version word is the AAD. This build writes the
+/// version-4 word over a metadata-free body, so the same calls now
+/// reproduce the v4 pin
+/// (`a_store_sealed_by_an_earlier_build_opens_and_is_reproduced_byte_for_byte`)
+/// and this file is kept as a read-only capture of what those builds left
+/// on disk. It opens, reads no metadata and is not rewritten by `open`; its
+/// first commit seals version 4, reports no crossing (the version went
+/// down), and leaves no version-5 image on disk.
 ///
 /// `testdata/keystore_v5_meta_snapshot.bin` holds the harness's account 0
 /// and two metadata entries -- one namespaced key and one foreign key --
 /// under the harness's fixed entropy at `CHEAP_FOR_TESTS`. The same calls
-/// reproduce it byte for byte, section included, and both captures open
-/// under their passwords without being rewritten.
+/// reproduce it byte for byte, section included, and it opens under its
+/// password without being rewritten.
 #[test]
-fn the_version_5_captures_open_and_are_reproduced_byte_for_byte() {
+fn the_version_5_captures_open_and_the_metadata_free_one_is_resealed_as_version_4() {
     const V5: &[u8] = include_bytes!("../testdata/keystore_v5_snapshot.bin");
     const V4: &[u8] = include_bytes!("../testdata/keystore_v4_snapshot.bin");
     const V5_META: &[u8] = include_bytes!("../testdata/keystore_v5_meta_snapshot.bin");
     const PASSWORD: &[u8] = b"pinned-store-password-not-for-real-use";
-    const SALT: [u8; SALT_LEN] = [0x3C; SALT_LEN];
     const NONCE_SEED: [u8; NONCE_SEED_LEN] = [0xC3; NONCE_SEED_LEN];
     const MASTER: [u8; SEED_LEN] = [0x7E; SEED_LEN];
     let unlock = Unlock { password: PASSWORD, nonce_seed: NONCE_SEED };
 
-    // 1. The metadata-free capture: reproduced byte for byte by the same
-    //    three calls, and the v4 pin differs only where the version word
-    //    puts its mark.
-    let dir = ScratchDir::new("v5-capture");
-    {
-        let mut ks = Keystore::create(
-            dir.path(),
-            &Init { password: PASSWORD, salt: SALT, nonce_seed: NONCE_SEED, kdf: Kdf::RECOMMENDED },
-        )
-        .unwrap_or_else(|e| panic!("{e}"));
-        let m = Secret::new(MASTER);
-        let _durable = ks.adopt_master(&m).unwrap_or_else(|e| panic!("{e}"));
-        ks.add(Account::derive(&m, 0)).unwrap_or_else(|e| panic!("{e}"));
-    }
-    let fresh = dir.snapshot_bytes_under(PASSWORD);
-    let first_difference = fresh.iter().zip(V5.iter()).position(|(a, b)| a != b);
-    assert!(
-        fresh.len() == V5.len() && first_difference.is_none(),
-        "this build does not reproduce, byte for byte, the captured version-5 store: {} bytes \
-         against {}, first difference at byte {:?}. Do NOT re-capture the file to make this green",
-        fresh.len(),
-        V5.len(),
-        first_difference
-    );
-    assert_eq!(&fresh[10..fresh.len() - TRAILER], &V4[10..V4.len() - TRAILER],
+    // 1. The metadata-free capture against the v4 pin: the same bytes beyond
+    //    the version word and the tag it authenticates.
+    assert_eq!(u16::from_le_bytes([V5[8], V5[9]]), VERSION, "the metadata-free capture is not version 5");
+    assert_eq!(u16::from_le_bytes([V4[8], V4[9]]), V4_VERSION);
+    assert_eq!(V5.len(), HEADER + BODY_HEADER + RECORD + TRAILER, "the metadata-free capture carries a section");
+    assert_eq!(&V5[10..V5.len() - TRAILER], &V4[10..V4.len() - TRAILER],
         "the v4 and v5 captures disagree beyond the version word: a metadata-free v5 body must \
          be byte-identical to a v4 body, and only the version word may move the AEAD tag");
-    assert_eq!(u16::from_le_bytes([fresh[8], fresh[9]]), VERSION);
-    assert_eq!(u16::from_le_bytes([V4[8], V4[9]]), V4_VERSION);
 
     // It opens under its password, reads no metadata, and is not rewritten.
     let dir = ScratchDir::new("v5-capture-open");
@@ -503,14 +517,39 @@ fn the_version_5_captures_open_and_are_reproduced_byte_for_byte() {
     write_snapshot(&dir, V5);
     let ks = Keystore::open(dir.path(), &unlock).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(ks.upgraded_from(), None);
+    assert_eq!(ks.format_version(), VERSION, "the handle does not report the version it opened");
     assert_eq!(
         ks.wallet_meta_value("app.example.labels").unwrap_or_else(|e| panic!("{e}")),
         None,
         "the metadata-free capture read a value"
     );
-    assert!(ks.view(&mochimo_crypto::derive::derive_account_tag(&Secret::new(MASTER), 0)).unwrap_or_else(|e| panic!("{e}")).is_some());
+    let m = Secret::new(MASTER);
+    assert!(ks.view(&mochimo_crypto::derive::derive_account_tag(&m, 0)).unwrap_or_else(|e| panic!("{e}")).is_some());
     drop(ks);
     assert_eq!(read_snapshot(&dir), V5, "open rewrote the version-5 capture");
+
+    // Its first commit seals version 4: the version went down, so no crossing
+    // is reported, and no version-5 image is left on disk.
+    let mut ks = Keystore::open(dir.path(), &unlock).unwrap_or_else(|e| panic!("{e}"));
+    ks.add(Account::derive(&m, 1)).unwrap_or_else(|e| panic!("the first write over the version-5 capture was refused: {e}"));
+    assert_eq!(
+        ks.upgraded_from(),
+        None,
+        "a commit that lowered the version from 5 to 4 was reported as a crossing"
+    );
+    assert_eq!(ks.format_version(), V4_VERSION, "a commit holding no metadata did not write version 4");
+    drop(ks);
+    let after = dir.snapshot_bytes_under(PASSWORD);
+    assert_eq!(u16::from_le_bytes([after[8], after[9]]), V4_VERSION, "the first commit did not re-seal the capture as version 4");
+    assert_eq!(
+        version_words_on_disk(&dir),
+        vec![V4_VERSION],
+        "an image other than the new version-4 one is left on disk: a build that reads version 4 \
+         and not 5 would still refuse the store"
+    );
+    let ks = Keystore::open(dir.path(), &unlock).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ks.tags().unwrap_or_else(|e| panic!("{e}")).len(), 2, "the re-sealed capture does not hold both accounts");
+    drop(ks);
 
     // 2. The metadata capture, under the harness's fixed entropy.
     let dir = ScratchDir::new("v5-meta-capture");
@@ -564,8 +603,8 @@ fn the_version_5_captures_open_and_are_reproduced_byte_for_byte() {
     assert_eq!(read_snapshot(&dir), V5_META, "open rewrote the version-5 metadata capture");
     println!(
         "  version-5 captures: {} bytes (metadata-free, the v4 pin's recipe at version \
-         {VERSION}) and {} bytes (one account, two meta entries) each open and reproduce byte \
-         for byte",
+         {VERSION}) opens and its first commit re-seals it as version {V4_VERSION}; {} bytes (one \
+         account, two meta entries) opens and is reproduced byte for byte",
         V5.len(),
         V5_META.len()
     );
@@ -683,72 +722,255 @@ fn wallet_meta_round_trips_through_commits_and_refuses_out_of_policy_names() {
     );
 }
 
-/// The captured version-4 store upgrades at its first commit, and the meta
-/// section appears only when written.
+/// The captured version-4 store stays version 4 through an ordinary commit,
+/// becomes version 5 with its first metadata name, and is version 4 again
+/// once its last name is removed.
 ///
 /// `testdata/keystore_v4_snapshot.bin` opens as written: no upgrade reported
-/// before a write, and no metadata to read. Its first write -- a metadata
-/// write -- re-seals it as version 5 with the section present and the
-/// account intact; a reopen reads the value and reports no crossing. The
-/// removal commits too, and the section is gone: the image length returns to
-/// the section-free formula.
+/// before a write, and no metadata to read. Its first write, an account
+/// added, re-seals it as version 4 and reports no crossing: nothing a build
+/// that reads version 4 and not 5 cannot open. The first metadata write
+/// re-seals it as version 5 with the section present and both accounts
+/// intact, and the handle reports the crossing from 4; a reopen reads the
+/// value and reports none. The removal of the name commits too: the section
+/// is gone, the image length returns to the section-free formula, the
+/// version word is 4 again with no crossing reported, and no version-5
+/// image is left on disk (on Windows the slot the version-5 image stood in
+/// is vacant).
 #[test]
-fn a_version_4_store_upgrades_at_its_first_commit_and_carries_meta_from_then_on() {
+fn a_version_4_store_becomes_version_5_with_its_first_name_and_4_again_after_its_last() {
     const IMAGE: &[u8] = include_bytes!("../testdata/keystore_v4_snapshot.bin");
     const PASSWORD: &[u8] = b"pinned-store-password-not-for-real-use";
     const NONCE_SEED: [u8; NONCE_SEED_LEN] = [0xC3; NONCE_SEED_LEN];
     const MASTER: [u8; SEED_LEN] = [0x7E; SEED_LEN];
     let unlock = Unlock { password: PASSWORD, nonce_seed: NONCE_SEED };
+    let word = |image: &[u8]| u16::from_le_bytes([image[8], image[9]]);
 
     let dir = ScratchDir::new("v4-upgrade-meta");
     drop(keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}")));
     write_snapshot(&dir, IMAGE);
     let mut ks = Keystore::open(dir.path(), &unlock).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(ks.upgraded_from(), None, "open reported a crossing before any write");
+    assert_eq!(ks.format_version(), V4_VERSION);
     assert_eq!(
         ks.wallet_meta_value("app.example.labels").unwrap_or_else(|e| panic!("{e}")),
         None,
         "a version-4 store read a metadata value it cannot hold"
     );
-    let tag = mochimo_crypto::derive::derive_account_tag(&Secret::new(MASTER), 0);
+    let m = Secret::new(MASTER);
+    let tag = mochimo_crypto::derive::derive_account_tag(&m, 0);
     assert!(ks.view(&tag).unwrap_or_else(|e| panic!("{e}")).is_some(), "the v4 pin's account is not viewable");
 
-    // The first write is a metadata write: the upgrade happens under it.
+    // An ordinary first write: version 4, and no crossing.
+    ks.add(Account::derive(&m, 1)).unwrap_or_else(|e| panic!("the first write over a version-4 store was refused: {e}"));
+    assert_eq!(ks.upgraded_from(), None, "an ordinary commit to a version-4 store was reported as a crossing");
+    assert_eq!(ks.format_version(), V4_VERSION, "an ordinary commit to a version-4 store did not write version 4");
+    assert_eq!(word(&dir.snapshot_bytes_under(PASSWORD)), V4_VERSION);
+
+    // The first name: version 5, and the crossing reported.
     let labels: &[u8] = br#"{"accounts":{}}"#;
-    let _durable = ks.set_wallet_meta("app.example.labels", labels).unwrap_or_else(|e| panic!("the first write over a version-4 store was refused: {e}"));
-    assert_eq!(ks.upgraded_from(), Some(V4_VERSION), "the handle does not report the crossing after the first write");
+    let _durable = ks.set_wallet_meta("app.example.labels", labels).unwrap_or_else(|e| panic!("the first metadata write was refused: {e}"));
+    assert_eq!(ks.upgraded_from(), Some(V4_VERSION), "the handle does not report the crossing the first name made");
+    assert_eq!(ks.format_version(), VERSION);
     drop(ks);
     let after = dir.snapshot_bytes_under(PASSWORD);
-    assert_eq!(u16::from_le_bytes([after[8], after[9]]), VERSION, "the first write did not re-seal the store as version 5");
+    assert_eq!(word(&after), VERSION, "the first metadata write did not re-seal the store as version 5");
     assert_eq!(
         after.len(),
-        HEADER + BODY_HEADER + RECORD + TRAILER + meta_section_len(&[("app.example.labels", labels)]),
-        "the re-sealed store is not one record plus the section the write made"
+        HEADER + BODY_HEADER + 2 * RECORD + TRAILER + meta_section_len(&[("app.example.labels", labels)]),
+        "the re-sealed store is not two records plus the section the write made"
     );
 
-    // A reopen reads the value; the account rode the upgrade untouched.
+    // A reopen reads the value; the accounts rode the upgrade untouched.
     let mut ks = Keystore::open(dir.path(), &unlock).unwrap_or_else(|e| panic!("{e}"));
-    assert_eq!(ks.upgraded_from(), None, "a store opened at the current version reports a crossing");
+    assert_eq!(ks.upgraded_from(), None, "a store opened at version 5 reports a crossing before any write");
     assert_eq!(ks.wallet_meta_value("app.example.labels").unwrap(), Some(labels));
-    assert!(ks.view(&tag).unwrap_or_else(|e| panic!("{e}")).is_some(), "the account did not ride the upgrade");
+    assert_eq!(ks.tags().unwrap_or_else(|e| panic!("{e}")).len(), 2, "the accounts did not ride the upgrade");
 
-    // Removing the name commits, and the section is gone from the image.
+    // Removing the last name: version 4 again, and no crossing reported.
     ks.remove_wallet_meta("app.example.labels").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        ks.upgraded_from(),
+        None,
+        "removing the last name was reported as a crossing, but the store is version 4 again, \
+         which every build that opened it before still opens"
+    );
+    assert_eq!(ks.format_version(), V4_VERSION);
     drop(ks);
     let after = dir.snapshot_bytes_under(PASSWORD);
-    assert_eq!(u16::from_le_bytes([after[8], after[9]]), VERSION);
+    assert_eq!(word(&after), V4_VERSION, "removing the last name did not re-seal the store as version 4");
     assert_eq!(
         after.len(),
-        HEADER + BODY_HEADER + RECORD + TRAILER,
-        "the section did not leave the image with the name: a metadata-free v5 body must stay \
-         byte-identical to a v4 body"
+        HEADER + BODY_HEADER + 2 * RECORD + TRAILER,
+        "the section did not leave the image with the name"
+    );
+    assert_eq!(
+        version_words_on_disk(&dir),
+        vec![V4_VERSION],
+        "a version-5 image is left on disk beside the version-4 one: a build that reads version 4 \
+         and not 5 refuses the store although it holds no metadata"
     );
     let ks = Keystore::open(dir.path(), &unlock).unwrap_or_else(|e| panic!("{e}"));
     assert_eq!(ks.wallet_meta_value("app.example.labels").unwrap(), None);
+    assert_eq!(ks.format_version(), V4_VERSION);
     println!(
-        "  version-4 upgrade: the pin opens unchanged, its first write (a metadata write) \
-         re-seals it as version {VERSION} with the section present, and the removal takes the \
-         section out again"
+        "  version-4 pin: an ordinary first write keeps version {V4_VERSION}; the first name re-seals \
+         it as version {VERSION} with the section present; removing the last name re-seals it as \
+         version {V4_VERSION}, with no version-{VERSION} image left on disk"
+    );
+}
+
+/// A store that never holds wallet metadata is version 4 from `create` on,
+/// through every kind of commit, and reports no crossing.
+///
+/// `create`, `adopt_master`, two `add`s, a reservation (`persist_advance`),
+/// a settle (`persist_settled`), an acknowledged advance
+/// (`persist_advance_to`) and rollback (`persist_rollback_to`), and the
+/// removal of an absent name, which commits nothing. After each: the handle
+/// reports version 4 and no crossing, and every image on disk (both slots on
+/// Windows) carries the version-4 word, so a build that reads version 4 and
+/// not 5 opens the store at every step. A reopen agrees.
+#[test]
+fn a_store_without_wallet_metadata_stays_version_4_through_every_commit() {
+    let dir = ScratchDir::new("v4-every-commit");
+    let check = |ks: &Keystore, step: &str| {
+        assert_eq!(
+            ks.format_version(),
+            V4_VERSION,
+            "{step}: the handle reports version {} for a store holding no metadata",
+            ks.format_version()
+        );
+        assert_eq!(ks.upgraded_from(), None, "{step}: a store that never left version 4 reported a crossing");
+        let words = version_words_on_disk(&dir);
+        assert!(
+            !words.is_empty() && words.iter().all(|&w| w == V4_VERSION),
+            "{step}: an image other than version 4 is on disk for a store holding no metadata, which \
+             a build reading version 4 and not 5 refuses: {words:?}"
+        );
+    };
+    let mut ks = keystore_harness::create(dir.path()).unwrap_or_else(|e| panic!("{e}"));
+    check(&ks, "create");
+    let m = Secret::new(IMPORTED_MASTER);
+    let _durable = ks.adopt_master(&m).unwrap_or_else(|e| panic!("{e}"));
+    check(&ks, "adopt_master");
+    ks.add(derived_account_0_of_the_imported_master()).unwrap_or_else(|e| panic!("{e}"));
+    check(&ks, "add");
+    ks.add(Account::derive(&m, 1)).unwrap_or_else(|e| panic!("{e}"));
+    check(&ks, "a second add");
+    let _receipt = ks.persist_advance(&IMPORTED_TAG, &DIGEST, FIGURES).unwrap_or_else(|e| panic!("{e}"));
+    check(&ks, "persist_advance");
+    ks.persist_settled(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}"));
+    check(&ks, "persist_settled");
+    let _receipt = ks.persist_advance_to(&IMPORTED_TAG, pos(4)).unwrap_or_else(|e| panic!("{e}"));
+    check(&ks, "persist_advance_to");
+    let _index = ks.persist_rollback_to(&IMPORTED_TAG, pos(2)).unwrap_or_else(|e| panic!("{e}"));
+    check(&ks, "persist_rollback_to");
+    let generation = ks.generation().unwrap_or_else(|e| panic!("{e}"));
+    ks.remove_wallet_meta("app.example.absent").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ks.generation().unwrap_or_else(|e| panic!("{e}")), generation, "removing an absent name committed");
+    check(&ks, "removing an absent name");
+    drop(ks);
+    let ks = reopen("v4 every commit", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    check(&ks, "reopen");
+    assert_eq!(ks.view(&IMPORTED_TAG).unwrap_or_else(|e| panic!("{e}")).map(|v| v.wots_index), Some(pos(2)));
+    println!(
+        "  version 4 throughout: create, adopt_master, two adds, a reservation, a settle, an advance \
+         and a rollback each leave only version-{V4_VERSION} images on disk and report no crossing"
+    );
+}
+
+/// Removing the last wallet-metadata name seals version 4 and leaves no image
+/// a build reading versions 3 and 4 alone would refuse, in the order the
+/// slot rule states; a commit that does not lower the version is the
+/// ordinary sequence.
+///
+/// Two metadata commits first make every image on disk version 5: on
+/// Windows both slots, so the image the removal supersedes and the one it
+/// overwrites are both version 5. On Windows the removal then writes the
+/// version-4 image into the slot not holding the newest one and flushes it,
+/// and only after that overwrites the superseded slot with the vacant frame
+/// (46 bytes) and flushes that. On Unix it is the four steps, and the one
+/// snapshot is version 4. Either way the handle reports version 4 and no
+/// crossing: it created the store at version 4. The next commit, an account
+/// added, is the layout's ordinary sequence and leaves only version-4 images.
+#[test]
+fn removing_the_last_name_leaves_no_image_a_version_4_reader_refuses() {
+    const NAME: &str = "app.example.labels";
+    let dir = ScratchDir::new("remove-last-name");
+    let mut ks = Keystore::create_with(dir.path(), Instrumented::new(Disk), &keystore_harness::init())
+        .unwrap_or_else(|e| panic!("{e}"));
+    ks.add(imported_account()).unwrap_or_else(|e| panic!("{e}"));
+    let _durable = ks.set_wallet_meta(NAME, b"x").unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ks.upgraded_from(), Some(V4_VERSION), "the first name stored was not reported as a crossing");
+    let _durable = ks.set_wallet_meta(NAME, b"y").unwrap_or_else(|e| panic!("{e}"));
+    let words = version_words_on_disk(&dir);
+    assert!(
+        words.iter().all(|&w| w == VERSION) && words.len() == if cfg!(windows) { 2 } else { 1 },
+        "premise: every image on disk is version 5 before the removal: {words:?}"
+    );
+
+    ks.medium_mut().reset_calls();
+    ks.remove_wallet_meta(NAME).unwrap_or_else(|e| panic!("{e}"));
+    let image_len = dir.snapshot_bytes().len();
+    assert_eq!(image_len, HEADER + BODY_HEADER + RECORD + TRAILER, "the section did not leave the image");
+    #[cfg(windows)]
+    {
+        // create wrote slot 1; the add, the two names and the removal
+        // alternate from slot 0, so the removal writes slot 1 and supersedes
+        // slot 0.
+        let slot0 = dir.path().join("accounts.mks");
+        let slot1 = dir.path().join("accounts.mks.1");
+        assert_eq!(
+            ks.medium().calls(),
+            &[
+                Call::WriteSlot { path: slot1.clone(), len: 46 + image_len },
+                Call::FlushSlot { path: slot1 },
+                Call::WriteSlot { path: slot0.clone(), len: 46 },
+                Call::FlushSlot { path: slot0 },
+            ],
+            "the removal is not the new image written and flushed, then the superseded slot made \
+             vacant and flushed"
+        );
+    }
+    #[cfg(unix)]
+    {
+        let tmp = dir.path().join("accounts.mks.tmp");
+        let snap = dir.path().join("accounts.mks");
+        assert_eq!(
+            ks.medium().calls(),
+            &[
+                Call::WriteTemp { path: tmp.clone(), len: image_len },
+                Call::FsyncFile { path: tmp.clone() },
+                Call::Rename { from: tmp, to: snap },
+                Call::FsyncDir { dir: dir.path().to_path_buf() },
+            ],
+            "the removal is not the four steps"
+        );
+    }
+    assert_eq!(
+        version_words_on_disk(&dir),
+        vec![V4_VERSION],
+        "the removal of the last name left an image a build reading version 4 and not 5 refuses"
+    );
+    assert_eq!(ks.format_version(), V4_VERSION);
+    assert_eq!(ks.upgraded_from(), None, "a store this handle created at version 4 and left at version 4 reported a crossing");
+
+    // The next commit does not lower the version: the ordinary sequence.
+    ks.medium_mut().reset_calls();
+    ks.add(Account::derive(&Secret::new(IMPORTED_MASTER), 1)).unwrap_or_else(|e| panic!("{e}"));
+    let ordinary = if cfg!(windows) { 2 } else { 4 };
+    assert_eq!(ks.medium().calls().len(), ordinary, "a commit that keeps version 4 is not the ordinary sequence: {:?}", ks.medium().calls());
+    let words = version_words_on_disk(&dir);
+    assert!(words.iter().all(|&w| w == V4_VERSION), "an ordinary commit left a version-5 image: {words:?}");
+    drop(ks);
+    let ks = reopen("remove last name", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(ks.wallet_meta_value(NAME).unwrap_or_else(|e| panic!("{e}")), None);
+    assert_eq!(ks.tags().unwrap_or_else(|e| panic!("{e}")).len(), 2);
+    assert_eq!(ks.format_version(), V4_VERSION);
+    println!(
+        "  last name removed: version {V4_VERSION} written, the superseded version-{VERSION} slot made \
+         vacant after the new one was flushed (Windows), no version-{VERSION} image left; the next \
+         commit is the ordinary sequence"
     );
 }
 
@@ -1490,6 +1712,273 @@ fn a_migrating_commit_stopped_or_torn_at_every_step_takes_the_plain_image_or_the
     println!("  migrating walk: {driven} interruption point(s), four stops and every tear of two writes");
 }
 
+/// The name the version-crossing walks below store and remove.
+const WALK_NAME: &str = "app.example.labels";
+
+/// The store the version-crossing walks start from: two accounts, a
+/// reservation open on the derived one, and, when `with_name`, one metadata
+/// name, so the store is version 5. Every commit after `create` goes
+/// through the returned handle, whose call log is then cleared.
+fn crossing_seed(dir: &ScratchDir, with_name: bool) -> Keystore<Instrumented<Disk>> {
+    let mut ks = Keystore::create_with(dir.path(), Instrumented::new(Disk), &keystore_harness::init())
+        .unwrap_or_else(|e| panic!("{e}"));
+    ks.add(imported_account()).unwrap_or_else(|e| panic!("{e}"));
+    ks.add(derived_account()).unwrap_or_else(|e| panic!("{e}"));
+    let _receipt = ks.persist_advance(&DERIVED_TAG, &DIGEST, FIGURES).unwrap_or_else(|e| panic!("{e}"));
+    if with_name {
+        let _durable = ks.set_wallet_meta(WALK_NAME, b"x").unwrap_or_else(|e| panic!("{e}"));
+    }
+    ks.medium_mut().reset_calls();
+    ks
+}
+
+/// What a version-crossing walk finds after an interrupted commit, reopened
+/// by this build: `true` when the commit's side is on disk (the name stored
+/// when `storing`, gone otherwise), checked to be whole -- the generation,
+/// the version the handle reports and the name agree -- with the open
+/// reservation riding both sides; and whether a build that reads versions 3
+/// and 4 alone would open the store (`version_words_on_disk`).
+fn crossing_observe(dir: &ScratchDir, at: &str, pre: u64, storing: bool) -> (bool, bool) {
+    let ks = keystore_harness::open(dir.path()).unwrap_or_else(|e| panic!("{at}: the store was refused: {e}"));
+    let named = ks.wallet_meta_value(WALK_NAME).unwrap_or_else(|e| panic!("{e}")).is_some();
+    let post = named == storing;
+    let generation = ks.generation().unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(generation, if post { pre + 1 } else { pre }, "{at}: the generation and the metadata disagree");
+    assert_eq!(
+        ks.format_version(),
+        if named { VERSION } else { V4_VERSION },
+        "{at}: the image taken does not carry the version its metadata calls for"
+    );
+    let reserved = ks
+        .view(&DERIVED_TAG)
+        .unwrap_or_else(|e| panic!("{e}"))
+        .unwrap_or_else(|| panic!("{at}: the derived account vanished"))
+        .pending;
+    assert_eq!(
+        reserved,
+        Some(Pending { spent_index: WotsIndex::ZERO, digest: DIGEST, figures: Some(FIGURES) }),
+        "{at}: the open reservation did not ride the commit"
+    );
+    let words = version_words_on_disk(dir);
+    let v4_reader_opens = !words.is_empty() && words.iter().all(|&w| w == V3_VERSION || w == V4_VERSION);
+    if named {
+        assert!(!v4_reader_opens, "{at}: the store holds a name and no version-5 image: {words:?}");
+    }
+    (post, v4_reader_opens)
+}
+
+/// The commit that stores the first wallet-metadata name, raising a
+/// version-4 store to version 5, stopped after each of its two steps or with
+/// its write torn in every way `tears` lists, leaves the old store or the new
+/// one, each whole: the reservation open beside it rides both. The old store
+/// holds no name and only version-4 images, which a build that reads version
+/// 4 and not 5 still opens; the new one holds the name under the version-5
+/// word.
+#[cfg(windows)]
+#[test]
+fn a_metadata_commit_that_raises_the_version_interrupted_at_every_step_leaves_the_old_store_or_the_new_one() {
+    const STEPS: [&str; 2] = ["write_slot", "flush_slot"];
+    let control = ScratchDir::new("upgrading-walk");
+    let mut ks = crossing_seed(&control, false);
+    let pre = ks.generation().unwrap_or_else(|e| panic!("{e}"));
+    let lens_before: Vec<usize> = ["accounts.mks", "accounts.mks.1"]
+        .iter()
+        .map(|name| std::fs::read(control.path().join(name)).map_or(0, |b| b.len()))
+        .collect();
+    let _durable = ks.set_wallet_meta(WALK_NAME, b"x").unwrap_or_else(|e| panic!("{e}"));
+    let calls = ks.medium().calls().to_vec();
+    let (target, frame_len) = match calls.first() {
+        Some(Call::WriteSlot { path, len }) => (usize::from(path.ends_with("accounts.mks.1")), *len),
+        other => panic!("the upgrading commit does not begin with a slot write: {other:?}"),
+    };
+    assert_eq!(calls.len(), STEPS.len(), "the upgrading commit is not two calls: {calls:?}");
+    drop(ks);
+    assert_eq!(crossing_observe(&control, "control", pre, true), (true, false), "the control did not store the name");
+
+    let mut driven = 0usize;
+    let mut old_side = 0usize;
+    for k in 1..=STEPS.len() {
+        let at = format!("upgrading stop {k}");
+        let dir = ScratchDir::new("upgrading-walk-stop");
+        let mut ks = crossing_seed(&dir, false);
+        ks.medium_mut().stop_after(Some(k));
+        let err = ks.set_wallet_meta(WALK_NAME, b"x").err();
+        assert_eq!(err, Some(Error::Io { op: STEPS[k - 1], kind: std::io::ErrorKind::Interrupted }), "{at}: not the injected error");
+        drop(ks);
+        // The write lands whole before either error, so the new image stands.
+        assert_eq!(crossing_observe(&dir, &at, pre, true), (true, false), "{at}: taken as the wrong side of the commit");
+        driven += 1;
+    }
+    for (mask, len) in tears(false, lens_before[target], frame_len) {
+        let at = format!("upgrading tear, sectors {mask:#b}, {len:?} bytes");
+        let dir = ScratchDir::new("upgrading-walk-tear");
+        let mut ks = crossing_seed(&dir, false);
+        ks.medium_mut().tear_after(
+            Some(1),
+            Box::new(move |stood: Option<&[u8]>, frame: &[u8]| -> Option<Vec<u8>> { torn(stood, frame, mask, len) }),
+        );
+        let err = ks.set_wallet_meta(WALK_NAME, b"x").err();
+        assert_eq!(err, Some(Error::Io { op: "write_slot", kind: std::io::ErrorKind::Interrupted }), "{at}: not the injected error");
+        drop(ks);
+        let whole = left_the_frame(mask, len, frame_len);
+        let (post, v4_reader_opens) = crossing_observe(&dir, &at, pre, true);
+        assert_eq!(post, whole, "{at}: taken as the wrong side of the commit");
+        if !post {
+            assert!(v4_reader_opens, "{at}: the old store holds no name, yet a build reading version 4 and not 5 would refuse it");
+            old_side += 1;
+        }
+        driven += 1;
+    }
+    assert!(old_side > 0, "no tear left the old store, so the old side was never observed");
+    println!("  upgrading walk: {driven} interruption point(s), two stops and every tear of the write; {old_side} left the old store, readable by a version-4 build");
+}
+
+/// The commit that removes the last wallet-metadata name, lowering a
+/// version-5 store to version 4, stopped after each of its four steps or
+/// with either write torn in every way `tears` lists.
+///
+/// This build always takes the old store or the new one, each whole, with
+/// the reservation riding both. Whether a build that reads version 4 and not
+/// 5 opens the result depends on where the commit stopped, as the slot rule
+/// states: not while the old store stands (it holds the name, so it is
+/// version 5); not when the new image was written but the superseded slot
+/// not yet overwritten, because that slot still holds an intact version-5
+/// image (the window the rule leaves, closed by the next commit, which this
+/// test makes and checks); and yes once the vacant frame reached that slot,
+/// whole or torn, so long as the tear did not leave the old frame standing.
+#[cfg(windows)]
+#[test]
+fn a_metadata_commit_that_lowers_the_version_interrupted_at_every_step_leaves_the_old_store_or_the_new_one() {
+    const STEPS: [&str; 4] = ["write_slot", "flush_slot", "write_slot", "flush_slot"];
+    let control = ScratchDir::new("lowering-walk");
+    let mut ks = crossing_seed(&control, true);
+    let pre = ks.generation().unwrap_or_else(|e| panic!("{e}"));
+    let before: Vec<Vec<u8>> = ["accounts.mks", "accounts.mks.1"]
+        .iter()
+        .map(|name| std::fs::read(control.path().join(name)).unwrap_or_default())
+        .collect();
+    ks.remove_wallet_meta(WALK_NAME).unwrap_or_else(|e| panic!("{e}"));
+    let calls = ks.medium().calls().to_vec();
+    let slot_of = |call: Option<&Call>| match call {
+        Some(Call::WriteSlot { path, len }) => (usize::from(path.ends_with("accounts.mks.1")), *len),
+        other => panic!("not a slot write: {other:?}"),
+    };
+    let (target, frame_len) = slot_of(calls.first());
+    let (superseded, vacant_len) = slot_of(calls.get(2));
+    assert_eq!(calls.len(), STEPS.len(), "the lowering commit is not four calls: {calls:?}");
+    assert_eq!((superseded, vacant_len), (1 - target, 46), "the second write is not the vacant frame over the superseded slot");
+    drop(ks);
+    assert_eq!(crossing_observe(&control, "control", pre, false), (true, true), "the control did not leave a store a version-4 build opens");
+
+    // After the new image is on disk and before the vacant frame is, a build
+    // reading version 4 and not 5 refuses; the next commit repairs that.
+    let repaired_by_the_next_commit = |dir: &ScratchDir, at: &str| {
+        let mut ks = keystore_harness::open(dir.path()).unwrap_or_else(|e| panic!("{at}: {e}"));
+        ks.persist_settled(&DERIVED_TAG).unwrap_or_else(|e| panic!("{at}: the next commit was refused: {e}"));
+        drop(ks);
+        let words = version_words_on_disk(dir);
+        assert!(
+            words.iter().all(|&w| w == V4_VERSION),
+            "{at}: the next commit did not overwrite the slot still holding the version-5 image: {words:?}"
+        );
+    };
+
+    let mut driven = 0usize;
+    for k in 1..=STEPS.len() {
+        let at = format!("lowering stop {k}");
+        let dir = ScratchDir::new("lowering-walk-stop");
+        let mut ks = crossing_seed(&dir, true);
+        ks.medium_mut().stop_after(Some(k));
+        let err = ks.remove_wallet_meta(WALK_NAME).err();
+        assert_eq!(err, Some(Error::Io { op: STEPS[k - 1], kind: std::io::ErrorKind::Interrupted }), "{at}: not the injected error");
+        drop(ks);
+        // Every step performs its call before its error, so the new image
+        // stands from the first; the vacant frame from the third.
+        assert_eq!(crossing_observe(&dir, &at, pre, false), (true, k >= 3), "{at}");
+        if k < 3 {
+            repaired_by_the_next_commit(&dir, &at);
+        }
+        driven += 1;
+    }
+    for (call, stood, frame) in [(1usize, &before[target], frame_len), (3, &before[superseded], vacant_len)] {
+        for (mask, len) in tears(false, stood.len(), frame) {
+            let at = format!("lowering tear of call {call}, sectors {mask:#b}, {len:?} bytes");
+            let dir = ScratchDir::new("lowering-walk-tear");
+            let mut ks = crossing_seed(&dir, true);
+            ks.medium_mut().tear_after(
+                Some(call),
+                Box::new(move |stood: Option<&[u8]>, frame: &[u8]| -> Option<Vec<u8>> { torn(stood, frame, mask, len) }),
+            );
+            let err = ks.remove_wallet_meta(WALK_NAME).err();
+            assert_eq!(err, Some(Error::Io { op: "write_slot", kind: std::io::ErrorKind::Interrupted }), "{at}: not the injected error");
+            drop(ks);
+            let (post, v4_reader_opens) = crossing_observe(&dir, &at, pre, false);
+            if call == 1 {
+                // The superseded slot is untouched: the old store, or the new
+                // image beside the intact version-5 one.
+                assert_eq!((post, v4_reader_opens), (left_the_frame(mask, len, frame), false), "{at}");
+            } else {
+                // The new image is flushed; the version-5 frame stands only
+                // where the tear left it exactly as it was.
+                let left_standing = std::fs::read(dir.path().join(if superseded == 1 { "accounts.mks.1" } else { "accounts.mks" }))
+                    .unwrap_or_default()
+                    == *stood;
+                assert_eq!((post, v4_reader_opens), (true, !left_standing), "{at}");
+            }
+            driven += 1;
+        }
+    }
+    println!("  lowering walk: {driven} interruption point(s), four stops and every tear of two writes");
+}
+
+/// The Unix form of the walk above: the commit that stores the first name,
+/// stopped after each of the four steps, leaves the old store (no name, the
+/// version-4 snapshot) until the rename and the new one (the name, version
+/// 5) from it, each whole, with the reservation riding both.
+#[cfg(unix)]
+#[test]
+fn a_metadata_commit_that_raises_the_version_interrupted_at_every_step_leaves_the_old_store_or_the_new_one() {
+    const STEPS: [&str; 4] = ["write_temp", "fsync_file", "rename", "fsync_dir"];
+    let control = ScratchDir::new("upgrading-walk");
+    let pre = crossing_seed(&control, false).generation().unwrap_or_else(|e| panic!("{e}"));
+    for k in 1..=STEPS.len() {
+        let at = format!("upgrading stop {k}");
+        let dir = ScratchDir::new("upgrading-walk-stop");
+        let mut ks = crossing_seed(&dir, false);
+        ks.medium_mut().stop_after(Some(k));
+        let err = ks.set_wallet_meta(WALK_NAME, b"x").err();
+        assert_eq!(err, Some(Error::Io { op: STEPS[k - 1], kind: std::io::ErrorKind::Interrupted }), "{at}: not the injected error");
+        drop(ks);
+        let post = k >= 3;
+        assert_eq!(crossing_observe(&dir, &at, pre, true), (post, !post), "{at}: taken as the wrong side of the commit");
+    }
+    println!("  upgrading walk: four stops, the old version-4 store before the rename and the new version-5 one from it");
+}
+
+/// The Unix form of the walk above: the commit that removes the last name,
+/// stopped after each of the four steps, leaves the old store (the name,
+/// version 5) until the rename and the new one (no name, the version-4
+/// snapshot, which a build reading version 4 and not 5 opens) from it.
+#[cfg(unix)]
+#[test]
+fn a_metadata_commit_that_lowers_the_version_interrupted_at_every_step_leaves_the_old_store_or_the_new_one() {
+    const STEPS: [&str; 4] = ["write_temp", "fsync_file", "rename", "fsync_dir"];
+    let control = ScratchDir::new("lowering-walk");
+    let pre = crossing_seed(&control, true).generation().unwrap_or_else(|e| panic!("{e}"));
+    for k in 1..=STEPS.len() {
+        let at = format!("lowering stop {k}");
+        let dir = ScratchDir::new("lowering-walk-stop");
+        let mut ks = crossing_seed(&dir, true);
+        ks.medium_mut().stop_after(Some(k));
+        let err = ks.remove_wallet_meta(WALK_NAME).err();
+        assert_eq!(err, Some(Error::Io { op: STEPS[k - 1], kind: std::io::ErrorKind::Interrupted }), "{at}: not the injected error");
+        drop(ks);
+        let post = k >= 3;
+        assert_eq!(crossing_observe(&dir, &at, pre, false), (post, post), "{at}: taken as the wrong side of the commit");
+    }
+    println!("  lowering walk: four stops, the old version-5 store before the rename and the new version-4 one from it");
+}
+
 /// `create` flushes the store directory's parent once before its first
 /// commit, whether it made the directory or found it, then runs the commit's
 /// four steps.
@@ -1534,10 +2023,11 @@ const BODY_HEADER: usize = 8 + 4 + 1 + 32;
 const RECORD: usize = 20 + 1 + 32 + 64 + 20 + 4 + 1 + 4 + 32 + 1 + 8 + 8;
 /// The Poly1305 tag.
 const TRAILER: usize = 16;
-/// The version this build writes.
+/// The newest version this build reads, and the one it writes while the
+/// store holds wallet metadata.
 const VERSION: u16 = 5;
-/// The version word the captured version-4 file carries, for the pin's own
-/// header check.
+/// The version word the captured version-4 file carries, and the one this
+/// build writes while the store holds no wallet metadata.
 const V4_VERSION: u16 = 4;
 /// The version-3 record (without the 17 figures bytes) and version word, for
 /// the captured version-3 files.
@@ -1562,7 +2052,7 @@ fn corrupt_snapshots_are_refused_by_exact_variant_and_never_panic() {
         HEADER + BODY_HEADER + 2 * RECORD + TRAILER,
         "the offsets below are derived from these widths; one of them moved"
     );
-    assert_eq!(u16::from_le_bytes([good[8], good[9]]), VERSION);
+    assert_eq!(u16::from_le_bytes([good[8], good[9]]), V4_VERSION, "a store holding no metadata is not version 4");
 
     // A flipped byte is `WrongPassword`, not `Corrupt`: the AEAD refuses it
     // before any record is read and deliberately does not distinguish damage
@@ -1664,9 +2154,16 @@ fn a_version_1_store_is_refused_with_upgrade_not_damage() {
     );
 
     let rendered = format!("{}", err.expect("checked above"));
-    // The message names the current version and that a version-3 or
-    // version-4 store is read and re-sealed.
-    for needle in ["format version 1", "reads version 5", "re-sealing it as version 5", "FRESH directory", "never by rewriting it in place"] {
+    // The message names the versions read and written, and that a
+    // version-3 store is re-sealed.
+    for needle in [
+        "format version 1",
+        "reads versions 3, 4 and 5",
+        "writes version 4, or version 5 while the store holds wallet metadata",
+        "a version-3 store is re-sealed by its first write",
+        "FRESH directory",
+        "never by rewriting it in place",
+    ] {
         assert!(rendered.contains(needle), "the message does not say {needle:?}: {rendered}");
     }
 }
@@ -2325,7 +2822,7 @@ fn the_version_refusal_names_the_refused_stores_first_account_and_how_to_compare
     let v3_dir = ScratchDir::new("format3-image");
     drop(Keystore::create(v3_dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}")));
     let good = read_snapshot(&v3_dir);
-    assert_eq!(u16::from_le_bytes([good[8], good[9]]), VERSION);
+    assert_eq!(u16::from_le_bytes([good[8], good[9]]), V4_VERSION);
     let mut forged = good.clone();
     forged[8..10].copy_from_slice(&2u16.to_le_bytes());
     let forged_text = render(&v3_dir, &forged, 2);

@@ -917,15 +917,17 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
     /// value: without it, every metadata edit would cost take-store plus a
     /// full re-reconciliation of every account over the network. It touches
     /// no reconciled session state, so a mid-session write cannot desync the
-    /// accounts view.
+    /// accounts view. The first name stored makes the store format version
+    /// 5, as that method describes.
     pub fn set_wallet_meta(&mut self, name: &str, value: &[u8]) -> Result<crate::keystore::Durable> {
         self.store.set_wallet_meta(name, value)
     }
 
     /// Remove one name from the wallet-scoped metadata, as one ordinary
     /// commit. Removing an absent but rule-conforming name succeeds and does
-    /// nothing. A mirror of [`Keystore::remove_wallet_meta`]; touches no
-    /// reconciled session state.
+    /// nothing; removing the last name makes the store version 4 again. A
+    /// mirror of [`Keystore::remove_wallet_meta`]; touches no reconciled
+    /// session state.
     pub fn remove_wallet_meta(&mut self, name: &str) -> Result<()> {
         self.store.remove_wallet_meta(name)
     }

@@ -354,6 +354,15 @@ fn next_steps(diverged: &[Divergence]) -> String {
     out
 }
 
+/// What a command reports about the store's format version once its commits
+/// are made: `Some` only when they raised it ([`outcome::Upgraded`]).
+fn upgraded<M: Medium>(store: &Keystore<M>) -> outcome::Upgraded {
+    store.upgraded_from().map(|from| outcome::Upgrade {
+        from,
+        to: store.format_version(),
+    })
+}
+
 fn cmd_restore<M: Medium, T: Transport>(
     mut store: Keystore<M>,
     client: &MeshClient<T>,
@@ -369,7 +378,7 @@ fn cmd_restore<M: Medium, T: Transport>(
             account,
             found: r.found,
             held_at: r.held_at,
-            upgraded: store.upgraded_from(),
+            upgraded: upgraded(&store),
         },
         Err(failure) => Outcome::RestoreRefused { account, failure },
     }
@@ -613,7 +622,9 @@ fn reservation_lines(spent_index: WotsIndex, reservation: &Reservation, indent: 
             "{indent}reserved figures  not recorded: this reservation was written under format \
              version 3, which carried neither the balance nor the block-to-live. Whether the \
              artifact can still be accepted cannot be told from this store; the next write \
-             re-seals the store as version {} with the figures declared absent.\n",
+             re-seals the store as version {} (version {} once it holds wallet metadata) with \
+             the figures declared absent.\n",
+            crate::keystore::format::V4_VERSION,
             crate::keystore::format::VERSION
         )),
         Reservation::Recorded(d) => {
@@ -923,7 +934,7 @@ fn cmd_settle<M: Medium, T: Transport>(
         Ok(access) => w.settle_if_landed(tag, &access),
         Err(e) => Err(e),
     };
-    let upgraded = w.store().upgraded_from();
+    let upgraded = upgraded(w.store());
     match settlement {
         Ok(settlement) => Outcome::Settled {
             settlement,
@@ -1240,7 +1251,7 @@ fn cmd_send<M: Medium, T: Transport>(
         send_total: plan.send_total(),
         fee_total: plan.fee_total(),
         change_total: plan.change_total(),
-        upgraded: w.store().upgraded_from(),
+        upgraded: upgraded(w.store()),
     }
 }
 
@@ -1353,7 +1364,7 @@ fn cmd_reconcile<M: Medium, T: Transport>(
             tag: *tag,
             to,
             reviewed,
-            upgraded: store.upgraded_from(),
+            upgraded: upgraded(&store),
         },
         Err(e) => Outcome::Failed(e),
     }

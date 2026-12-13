@@ -11,6 +11,15 @@
 //! takes the image with the higher generation. A crash at any step, including
 //! a torn write, leaves at least one intact image once a flush has returned.
 //!
+//! A build reads the header of every intact image before it compares
+//! generations, so it refuses a store whose older slot holds a version it
+//! does not read. A commit that lowers the version word (the last
+//! wallet-metadata name removed, version 5 to 4) therefore makes the slot it
+//! superseded vacant once its own slot is flushed (`Keystore::write_slots`).
+//! A store holding no metadata is then left with no version-5 image in
+//! either slot, except after a crash between those two flushes, which the
+//! next commit repairs by overwriting that slot.
+//!
 //! # The frame
 //!
 //! ```text
@@ -520,7 +529,8 @@ mod tests {
         let whole = (sorted(&sealed(10, 1, &SALT)), Content::Absent);
         for (route, (slot0, slot1)) in [("frames", framed_pair), ("whole file", whole)] {
             let taken = take(&slot0, &slot1, PASSWORD).unwrap_or_else(|e| panic!("{route}: {e}"));
-            assert_eq!(taken.version, format::VERSION, "{route}: the version is not the image's");
+            // `sealed` carries no wallet metadata, so its word is version 4.
+            assert_eq!(taken.version, format::V4_VERSION, "{route}: the version is not the image's");
             assert_eq!(taken.salt, SALT, "{route}: the salt is not the image's");
             assert_eq!(taken.kdf, crypt::Kdf::CHEAP_FOR_TESTS, "{route}: the parameters are not the image's");
             assert!(taken.key[..] == key[..], "{route}: the key is not the one the image was sealed under");
