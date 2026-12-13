@@ -76,6 +76,16 @@
 //! on another install, this store cannot tell; if the chain first shows the
 //! tag at a position other than zero, the divergence report and its recovery
 //! path apply unchanged.
+//!
+//! That a first sighting at position 0 means key 0 has not signed rests on
+//! two things the wallet cannot check: the ledger keeps an emptied tag's
+//! entry at its next key (`recon`'s ledger fact 1), and the node reports
+//! truthfully the ledger of the chain the store is used against. No request
+//! names a chain the Mesh's deployments tell apart, so on a ledger that
+//! dropped emptied tags, from a dishonest node, or from a node on another
+//! chain, a tag spent from key 0 can show at key 0 again, and the account's
+//! next spend would sign with key 0 a second time. A store is used against
+//! one chain only.
 
 use core::fmt;
 
