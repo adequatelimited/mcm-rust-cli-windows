@@ -48,9 +48,9 @@ fn added_upgrade(upgraded: Upgraded) -> String {
             "\n\nThis store is now format version {to}; it was version {from} until this command. It \
              stays version {to} while an account added here waits for the chain to show it, or while \
              anything else is kept in the wallet metadata, and until then an older build of this \
-             wallet, one that reads version {from} and not {to}, will not open it. The first command \
-             that sees an added account on the chain clears that account's mark. Nothing was retyped \
-             and nothing needs to be."
+             wallet, one that reads version {from} and not {to}, will not open it. Once the chain \
+             shows an added account, the next `balance` or `status` clears that account's mark. \
+             Nothing was retyped and nothing needs to be."
         ),
         other => upgrade(other),
     }
@@ -176,8 +176,9 @@ fn balance(accounts: &[AccountLine], awaiting: &[AwaitingBalance]) -> Report {
              chain -- the node answered \"account not found\", which is also its answer when a \
              lookup fails or when it serves another chain. If this seed was used on another \
              install, this wallet cannot tell. Its balance is not yet seen and is counted in no \
-             figure here, and no operation acts on it until the chain shows it; the first command \
-             that does makes it an ordinary account. `address` prints its destination.\n",
+             figure here, and no operation acts on it until the chain shows it; the next \
+             `balance` or `status` that sees it there makes it an ordinary account. `address` \
+             prints its destination.\n",
         );
     }
     out.push_str(
@@ -316,9 +317,9 @@ fn outcome(outcome: &Outcome) -> Report {
                  Mochimo wallet takes. The indented `address` is the 40-byte entry the ledger will \
                  hold; it is not a destination.\n\nNo node was asked and nothing here needs one: \
                  `add` works offline and air-gapped, and so does `address`, which prints this \
-                 destination again. The first command that sees the account on the chain -- \
-                 `balance`, `status <destination>` -- clears the mark, and the account is an \
-                 ordinary one from then on.\n\n`add` is only for an account never used anywhere. \
+                 destination again. Once the chain shows the account, the next `balance` or \
+                 `status <destination>` clears the mark, and the account is an ordinary one from \
+                 then on.\n\n`add` is only for an account never used anywhere. \
                  One that may have been used or funded -- from this seed on another install, or \
                  from an older copy of this store -- goes into the store through `restore \
                  --account {account}`, which asks the chain where its key stands; this store \
@@ -536,9 +537,9 @@ fn outcome(outcome: &Outcome) -> Report {
                  was used on another install, this wallet cannot tell. Nothing acts on the account \
                  until the chain shows it.\n  address  {}\n\nThe first line is the DESTINATION to \
                  fund -- the form every Mochimo wallet takes. The indented `address` is the 40-byte \
-                 entry the ledger will hold; it is not a destination. The first command that sees \
-                 the account on the chain clears its mark, and it is an ordinary account from \
-                 then on. Nothing was changed.",
+                 entry the ledger will hold; it is not a destination. Once the chain shows the \
+                 account, the next `balance` or `status` clears its mark, and it is an ordinary \
+                 account from then on. Nothing was changed.",
                 hex_bytes(address)
             )),
         },
@@ -1801,9 +1802,9 @@ fn reconciled(
              acknowledge and nothing this command could move. {nothing}{still}\n  The node's \
              \"account not found\" also arrives when a lookup fails or it serves another chain, \
              and if this seed was used on another install, this wallet cannot tell. The account's \
-             destination is where it is funded -- `address 0x{}` prints it -- and the first \
-             command that sees it on the chain makes it an ordinary account. Until then every \
-             acting command refuses it the same way.",
+             destination is where it is funded -- `address 0x{}` prints it -- and once the chain \
+             shows it, the next `balance` or `status` makes it an ordinary account. Until then \
+             every acting command refuses it the same way.",
             hex_bytes(tag),
             hex_bytes(tag)
         )),

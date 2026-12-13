@@ -1284,9 +1284,10 @@ impl<M: Medium> Keystore<M> {
     }
 
     /// Take the accounts in `shown` out of the awaiting-balance mark, in one
-    /// commit, because the chain has shown each of them. `Wallet::open` and
-    /// every command-line path that asks the chain without a wallet call
-    /// this before they return.
+    /// commit, because the chain has shown each of them. `Wallet::open`
+    /// calls this before it returns, and so do `status`, `reconcile`,
+    /// `discover`, `restore` and `import` without a wallet, except on the
+    /// refusals the specification's *Clearing the mark* names.
     ///
     /// A tag the mark does not name is passed over, and when the mark names
     /// none of `shown` (or cannot be read, so names none) nothing is

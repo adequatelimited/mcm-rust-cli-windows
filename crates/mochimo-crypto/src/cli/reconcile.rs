@@ -95,9 +95,9 @@ pub enum Status {
 /// `status` as the command runs it: [`account_status`], the
 /// awaiting-balance partition `Wallet::open` makes for the account, and the
 /// account's awaiting-balance mark cleared, in one commit before this
-/// returns, when the chain shows it — as every path that asks the chain
-/// does. An unmarked account is reported exactly as [`account_status`]
-/// reports it, and its store is not written.
+/// returns, when the chain shows it, as `Wallet::open` clears it. An
+/// unmarked account is reported exactly as [`account_status`] reports it,
+/// and its store is not written.
 ///
 /// # Errors
 ///

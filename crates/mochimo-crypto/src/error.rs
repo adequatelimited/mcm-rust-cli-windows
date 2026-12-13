@@ -773,17 +773,18 @@ impl fmt::Display for Error {
                  answer also arrives when a lookup fails or the node serves another chain, and if \
                  this seed was used on another install, this wallet cannot tell. Its balance is \
                  not yet seen, and no operation acts on it until the chain shows it. Its \
-                 destination is where it is funded (`address` prints it); the first command that \
-                 sees the account on the chain makes it an ordinary one",
+                 destination is where it is funded (`address` prints it); once the chain shows the \
+                 account, the next `balance` or `status` makes it an ordinary one",
             ),
             Error::AwaitingMarkFull { marked } => write!(
                 f,
                 "this store has no room to mark another account as awaiting balance: the wallet \
                  metadata, which holds the marks of {marked} account(s) stored as new and not yet \
                  shown by the chain beside anything else kept there, would pass its {}-byte cap. \
-                 Nothing was written. A mark is cleared the first time the chain shows its account, \
-                 so funding one of those accounts makes room; an account that has been used or \
-                 funded is added with `restore --account N` instead, which stores no mark",
+                 Nothing was written. Once the chain shows one of those accounts, the next \
+                 `balance` or `status` clears its mark, so funding one of them makes room; an \
+                 account that has been used or funded is added with `restore --account N` \
+                 instead, which stores no mark",
                 crate::keystore::format::MAX_META_SECTION
             ),
             Error::AwaitingMarkNotCleared { cause } => write!(
@@ -792,8 +793,8 @@ impl fmt::Display for Error {
                  commit that clears its mark failed ({cause}). The store handle is poisoned, as \
                  after every failed commit, so nothing more is done with it here: memory and disk \
                  may disagree, and the write is not retried. Run the command again. The store \
-                 holds the mark or does not, whole either way, and the next command that sees \
-                 the account on the chain clears it"
+                 holds the mark or does not, whole either way, and the next `balance` or `status` \
+                 that sees the account on the chain clears it"
             ),
             Error::AcknowledgementDoesNotMatch => f.write_str(
                 "this acknowledgement does not name the divergence this store is in now. An \

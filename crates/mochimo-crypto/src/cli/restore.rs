@@ -13,8 +13,15 @@
 //! store already holds is reported and not moved; advancing a held account
 //! is `reconcile`'s job (I4). If `add` stored the held account as new, the
 //! chain has now shown it, so its awaiting-balance mark is cleared before
-//! the command returns, as on every path that asks the chain. Restore and
-//! import never mark an account they add.
+//! the command returns. Two refusals return before that point although the
+//! node has answered with the account's ledger entry, and clear nothing: no
+//! position the scan reaches reproduces the chain's address
+//! ([`RestoreFailure::NoIndexReproducesTheAddress`]), and, for an extension
+//! import, the export records a position past the chain's
+//! ([`RestoreFailure::ExtensionKeyAlreadySigned`]). Their pages say nothing
+//! was written, which stays true; the mark stays until another command that
+//! clears marks sees the account. Restore and import never mark an account
+//! they add.
 //!
 //! No CLI command holds a `Wallet` and a mutable `Keystore` at once. The
 //! commands that hold a mutable store (`create`, `restore`, `reconcile`)
@@ -191,8 +198,8 @@ pub struct Restored {
 }
 
 /// Clear the awaiting-balance mark of a held account the chain has just
-/// shown, in one commit, as every path that asks the chain does: `true`
-/// when the account was marked. An unmarked account is not written.
+/// shown, in one commit: `true` when the account was marked. An unmarked
+/// account is not written.
 ///
 /// # Errors
 ///

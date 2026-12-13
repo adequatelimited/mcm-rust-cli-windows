@@ -25,9 +25,11 @@
 //! nothing is reserved or signed, so like `address` and `restore` it does not
 //! go through `Wallet::open`. The one write the command can make is
 //! [`clear_shown`]'s: a held account `add` stored as new that the node now
-//! resolves has been shown by the chain, so its awaiting-balance mark is
-//! cleared before the command returns, as on every path that asks the
-//! chain.
+//! resolves has been shown by the chain, so once the sweep completes its
+//! awaiting-balance mark is cleared before the command returns. A sweep
+//! stopped by a node it cannot reach returns no sightings and clears
+//! nothing, the accounts it resolved before stopping included; their marks
+//! stay until another command that clears marks sees them.
 
 use crate::account::{AccountKind, WotsIndex};
 use crate::addr::Tag;
@@ -173,10 +175,10 @@ fn sweep_asking<M: Medium, T: Transport, E: From<SweepFailure>>(
     Ok(Sweep { to, sightings })
 }
 
-/// Clear the awaiting-balance mark of every held account the sweep found
-/// resolved, in one commit, as every path that asks the chain does: the
-/// chain has shown each of them. Returns the account indices whose mark was
-/// cleared, ascending; an unmarked store is not written.
+/// Clear the awaiting-balance mark of every held account a completed sweep
+/// found resolved, in one commit: the chain has shown each of them. Returns
+/// the account indices whose mark was cleared, ascending; an unmarked store
+/// is not written.
 ///
 /// # Errors
 ///
