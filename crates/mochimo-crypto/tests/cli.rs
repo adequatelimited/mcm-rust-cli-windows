@@ -2118,6 +2118,10 @@ fn reconcile_clears_the_mark_of_every_account_the_chain_shows() {
     let tag1 = mochimo_crypto::derive::derive_account_tag(&m, 1);
     let (dir, mut ks) = marked_store("cli-reconcile-clears");
     let _added = mochimo_crypto::cli::add::add_account(&mut ks, 1, &m).unwrap_or_else(|e| panic!("{e}"));
+    // A command opens its own handle: this one did not make the adds, whose
+    // crossing to version 5 its page would otherwise report.
+    drop(ks);
+    let ks = reopen("cli reconcile clears", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
     // TAG was used on another install: the chain holds it two keys on.
     let chain = || MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(2), 5)), (tag1, ChainState::Absent)]));
     let r = cli::run(ks, chain(), &Command::Reconcile { tag: TAG, advance_to: 2 });
@@ -2125,7 +2129,7 @@ fn reconcile_clears_the_mark_of_every_account_the_chain_shows() {
     assert_says(&r, "One write was made besides this decision's", "the clearing");
     assert_says(&r, "advanced account", "the decision");
     assert!(!r.text.contains(&format!("account {}: the node did not resolve", hexs(&tag1))), "the awaiting account was reported as diverged:\n{}", r.text);
-    assert!(!r.text.contains("now format version 4"), "a clearing that left a mark behind named version 4:\n{}", r.text);
+    assert!(!r.text.contains("format version"), "a clearing that left a mark behind named a version:\n{}", r.text);
     assert_eq!(marked_on_disk(&dir), (vec![tag1], 5), "reconcile did not clear the shown account's mark, or cleared the other");
     assert_eq!(stored_index(&dir), 2);
 
@@ -2134,6 +2138,49 @@ fn reconcile_clears_the_mark_of_every_account_the_chain_shows() {
     assert_eq!(r.code, Code::Refused, "{}", r.text);
     assert_says(&r, "this account is awaiting balance", "the named refusal");
     assert!(!r.text.contains("One write was made"), "a review that cleared nothing reported a write:\n{}", r.text);
+}
+
+/// A `reconcile` whose decision moves no index still clears the mark of
+/// every marked account the chain showed, in the one commit its page names:
+/// nothing to reconcile for a marked account in sync, a refused target, and
+/// the named account awaiting beside a marked sibling the chain shows, whose
+/// tag alone leaves the mark. No index moves in any of them.
+#[test]
+fn reconcile_clears_the_shown_marks_for_a_decision_that_moves_no_index() {
+    let m = master();
+    let tag1 = mochimo_crypto::derive::derive_account_tag(&m, 1);
+    let the_write = "One write was made besides this decision's";
+
+    // Nothing to reconcile: the marked account is in sync at position 0.
+    let (dir, ks) = marked_store("cli-reconcile-no-move-in-sync");
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 9))])), &Command::Reconcile { tag: TAG, advance_to: 2 });
+    assert_eq!(r.code, Code::Refused, "{}", r.text);
+    assert_says(&r, "there is nothing to reconcile", "the decision");
+    assert_says(&r, the_write, "the clearing beside nothing to reconcile");
+    assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "nothing to reconcile left the shown account's mark");
+    assert_eq!(stored_index(&dir), 0);
+
+    // A refused target: the chain holds the account at 2, and 5 is named.
+    let (dir, ks) = marked_store("cli-reconcile-no-move-refused");
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(2), 5))])), &Command::Reconcile { tag: TAG, advance_to: 5 });
+    assert_eq!(r.code, Code::Refused, "{}", r.text);
+    assert_says(&r, "--advance-to 5 does not match the index this divergence reports (2)", "the decision");
+    assert_says(&r, the_write, "the clearing beside a refused target");
+    assert!(!r.text.contains("advanced account"), "a refused target was advanced:\n{}", r.text);
+    assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "a refused target left the shown account's mark");
+    assert_eq!(stored_index(&dir), 0, "a refused target moved the index");
+
+    // The named account awaiting, beside a marked sibling the chain shows.
+    let (dir, mut ks) = marked_store("cli-reconcile-no-move-awaiting");
+    let _added = mochimo_crypto::cli::add::add_account(&mut ks, 1, &m).unwrap_or_else(|e| panic!("{e}"));
+    let paid = mochimo_crypto::addr::from_implicit(&tag1);
+    let chain = Chain::new(&[(TAG, ChainState::Absent), (tag1, ChainState::At(paid, 3))]);
+    let r = cli::run(ks, MeshClient::new(chain), &Command::Reconcile { tag: TAG, advance_to: 0 });
+    assert_eq!(r.code, Code::Refused, "{}", r.text);
+    assert_says(&r, "this account is awaiting balance", "the decision");
+    assert_says(&r, the_write, "the clearing beside the awaiting refusal");
+    assert_eq!(marked_on_disk(&dir), (vec![TAG], 5), "the sibling's mark is not the one cleared");
+    assert_eq!(stored_index(&dir), 0);
 }
 
 /// `reconcile` clears the marks of the accounts the chain showed ahead of
@@ -2349,7 +2396,7 @@ fn discover_and_restore_clear_the_mark_of_a_held_account_the_node_resolves() {
     assert_eq!(r.code, Code::Ok, "{}", r.text);
     assert_says(&r, "One write was made: the node resolved account(s)", "discover names the clearing");
     assert!(!r.text.contains("the store is unchanged"), "discover said nothing was written:\n{}", r.text);
-    assert!(!r.text.contains("now format version 4"), "a clearing that left a mark behind named version 4:\n{}", r.text);
+    assert!(!r.text.contains("format version"), "a clearing that left a mark behind named a version:\n{}", r.text);
     assert_eq!(marked_on_disk(&dir), (vec![tag1], 5), "discover did not clear the resolved account's mark");
     let ks = reopen("cli discover again", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
     let r = cli::run(ks, chain(), &Command::Discover { to: 2 });
@@ -8171,6 +8218,10 @@ fn a_reconcile_cancelled_at_any_point_writes_nothing() {
 /// control advances and clears the mark once its decision is made, and a
 /// reconcile cancelled at any point clears no mark either -- the snapshot
 /// is unchanged and still marked.
+///
+/// The clearing asks nothing of its own, so the control checks eleven
+/// times, as over an unmarked account; the last check comes before the
+/// clearing commit.
 #[test]
 fn a_reconcile_cancelled_at_any_point_clears_no_mark() {
     use mochimo_crypto::cli::reconcile;
@@ -8188,6 +8239,7 @@ fn a_reconcile_cancelled_at_any_point_clears_no_mark() {
     drop(ks);
     assert_eq!((stored_index(&dir), marked_on_disk(&dir)), (3, (Vec::new(), 4)));
     let askings = measure.asked.get();
+    assert_eq!(askings, 11, "the reconcile asked its cancel {askings} time(s), not 11");
 
     for (at, stop) in (0..askings).flat_map(|at| [(at, StopAt::new(at)), (at, StopAt::once(at))]) {
         let (dir, mut ks) = marked_store("cli-reconcile-cancel-marked");
