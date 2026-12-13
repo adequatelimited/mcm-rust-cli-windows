@@ -1541,13 +1541,16 @@ pub fn advance_after_operator_review<M: Medium, T: Transport>(
     scope: &ScanScope,
     cancel: &Cancel<'_>,
 ) -> Result<AdvanceReceipt> {
-    // No extra check between the re-check and the write.
-    guarded::advance_after_operator_review(store, client, tag, access, ack, scope, cancel, || Ok(()))
+    // No extra step between the re-check and the write.
+    guarded::advance_after_operator_review(store, client, tag, access, ack, scope, cancel, |_| Ok(()))
 }
 
-/// The acknowledged advance and rollback with a `before_write` check run
+/// The acknowledged advance and rollback with a `before_write` step run
 /// after the re-check matches and before the write, used by cancellable
-/// operations. An `Err` from `before_write` is returned with nothing written.
+/// operations. The step is given the store, so it can make a commit of its
+/// own ahead of the write: `reconcile` checks its cancel there, then clears
+/// the awaiting-balance marks of the accounts the chain showed. An `Err`
+/// from the step is returned and the write is not made.
 ///
 /// A separate module so the calls keep the names the CLI containment scan
 /// permits only in `cli/reconcile.rs`.
@@ -1559,7 +1562,7 @@ pub(crate) mod guarded {
     use crate::keystore::{KeyAccess, Keystore, Medium};
     use crate::mesh::{MeshClient, Transport};
 
-    /// The advance's seven arguments plus the check run before the write.
+    /// The advance's seven arguments plus the step run before the write.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn advance_after_operator_review<M: Medium, T: Transport>(
         store: &mut Keystore<M>,
@@ -1569,7 +1572,7 @@ pub(crate) mod guarded {
         ack: OperatorAcknowledgement,
         scope: &ScanScope,
         cancel: &Cancel<'_>,
-        before_write: impl FnOnce() -> Result<()>,
+        before_write: impl FnOnce(&mut Keystore<M>) -> Result<()>,
     ) -> Result<AdvanceReceipt> {
         if ack.tag != *tag {
             return Err(Error::AcknowledgementDoesNotMatch);
@@ -1580,13 +1583,13 @@ pub(crate) mod guarded {
                 if d.advance_target() != Some(ack.target) {
                     return Err(Error::AcknowledgementDoesNotMatch);
                 }
-                before_write()?;
+                before_write(store)?;
                 store.persist_advance_to(tag, ack.target)
             }
         }
     }
 
-    /// The rollback's seven arguments plus the check run before the write.
+    /// The rollback's seven arguments plus the step run before the write.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rollback_after_operator_review<M: Medium, T: Transport>(
         store: &mut Keystore<M>,
@@ -1596,7 +1599,7 @@ pub(crate) mod guarded {
         ack: RollbackAcknowledgement,
         scope: &ScanScope,
         cancel: &Cancel<'_>,
-        before_write: impl FnOnce() -> Result<()>,
+        before_write: impl FnOnce(&mut Keystore<M>) -> Result<()>,
     ) -> Result<WotsIndex> {
         if ack.tag != *tag {
             return Err(Error::AcknowledgementDoesNotMatch);
@@ -1607,7 +1610,7 @@ pub(crate) mod guarded {
                 if d.rollback_target() != Some(ack.target) {
                     return Err(Error::AcknowledgementDoesNotMatch);
                 }
-                before_write()?;
+                before_write(store)?;
                 store.persist_rollback_to(tag, ack.target)
             }
         }
@@ -1638,7 +1641,7 @@ pub fn rollback_after_operator_review<M: Medium, T: Transport>(
     scope: &ScanScope,
     cancel: &Cancel<'_>,
 ) -> Result<WotsIndex> {
-    guarded::rollback_after_operator_review(store, client, tag, access, ack, scope, cancel, || Ok(()))
+    guarded::rollback_after_operator_review(store, client, tag, access, ack, scope, cancel, |_| Ok(()))
 }
 
 /// Resubmits a saved copy of a transaction whose settle the chain has

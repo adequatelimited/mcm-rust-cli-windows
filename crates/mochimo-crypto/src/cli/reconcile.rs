@@ -17,6 +17,16 @@
 //! [`advance_acknowledged`] and [`rollback_acknowledged`] reconcile every
 //! account first and return every report with the decision.
 //!
+//! Reconciling every account is also a sighting of each account `add`
+//! stored as new that the chain shows, so the review clears their
+//! awaiting-balance marks in one commit once its decision is made. For an
+//! advance or a rollback that commit comes after the re-check has matched
+//! and the last cancel check has passed, and before the move: a cancelled
+//! review writes nothing, a failed clearing leaves every index where it
+//! was, and a move that fails after it leaves the account unmarked and
+//! diverged. A review whose re-check fails to match writes nothing either.
+//! [`status`] clears the named account's mark the same way.
+//!
 //! No CLI command holds a `Wallet` and a mutable `Keystore` at once. The
 //! commands that hold a mutable store (`create`, `restore`, `reconcile`)
 //! never reach a signer; `invariants.rs::the_cli_cannot_reach_around_the_wallet`
@@ -177,8 +187,10 @@ pub struct Reviewed {
     pub accounts: usize,
     /// The accounts whose awaiting-balance mark this review cleared, in tag
     /// order, because the chain showed them. The clearing commit is made
-    /// once the decision is made, after its own write if it makes one, and
-    /// not at all when the review is cancelled or fails.
+    /// once the decision is made, ahead of the move when the decision is an
+    /// advance or a rollback, and not at all when the review is cancelled
+    /// or its re-check before the move fails to match. A move that fails
+    /// after the clearing returns its error, and the marks stay cleared.
     pub cleared: Vec<Tag>,
     /// The decision.
     pub outcome: Outcome,
@@ -195,7 +207,10 @@ pub struct Reviewed {
 ///
 /// # Errors
 ///
-/// Returns an error if the store cannot be read or the advance fails.
+/// Returns an error if the store cannot be read or the advance fails. The
+/// commit clearing the awaiting-balance marks of accounts the chain showed
+/// is made ahead of the advance, so when it fails
+/// ([`Error::AwaitingMarkNotCleared`]) no index has moved.
 pub fn advance_acknowledged<M: Medium, T: Transport>(
     store: &mut Keystore<M>,
     client: &MeshClient<T>,
@@ -262,7 +277,10 @@ pub fn advance_acknowledged_with_progress<M: Medium, T: Transport>(
 ///
 /// # Errors
 ///
-/// Returns an error if the store cannot be read or the rollback fails.
+/// Returns an error if the store cannot be read or the rollback fails. As
+/// for [`advance_acknowledged`], a failed commit clearing awaiting-balance
+/// marks ([`Error::AwaitingMarkNotCleared`]) comes before the rollback, so
+/// no index has moved then.
 pub fn rollback_acknowledged<M: Medium, T: Transport>(
     store: &mut Keystore<M>,
     client: &MeshClient<T>,
@@ -438,10 +456,14 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
         }
     }
     // A marked account the chain has shown is an ordinary account from here
-    // on. Its mark is cleared in one commit once the decision is made, on
-    // every path that returns one (`with_marks_cleared`), so a cancelled or
-    // failed review writes no clearing; a failed clearing commit poisons the
-    // store and is returned in place of the decision.
+    // on. Its mark is cleared in one commit once the decision is made: for a
+    // decision that moves no index, before it is returned
+    // (`with_marks_cleared`); for an advance or a rollback, ahead of the
+    // move, once the re-check has matched and the last cancel check has
+    // passed (`before_write` below). So a cancelled review writes nothing,
+    // and so does one whose re-check fails to match; a failed clearing
+    // commit poisons the store, is returned in place of the decision, and
+    // leaves every index where it was.
     let divergence = match named {
         Some(Ok(status)) => {
             reviewed.outcome = Outcome::NothingToReconcile(status);
@@ -490,10 +512,20 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
     }
     // Cancellation is checked once more after the re-check matches and
     // before the write, since the walk checks only before each position.
-    // This extra check is not counted as a walk position.
-    let before_write = || match cancel.stop() {
-        true => Err(Error::Cancelled),
-        false => Ok(()),
+    // This extra check is not counted as a walk position. Past it nothing
+    // cancels the review, so the shown accounts' marks are cleared there,
+    // ahead of the move: a failed clearing leaves the index where it was,
+    // and a move that fails after it leaves the account unmarked and
+    // diverged, as an unmarked account is.
+    let mut cleared: Vec<Tag> = Vec::new();
+    let before_write = |store: &mut Keystore<M>| {
+        if cancel.stop() {
+            return Err(Error::Cancelled);
+        }
+        if !shown.is_empty() {
+            cleared = store.clear_awaiting(&shown)?;
+        }
+        Ok(())
     };
     let (moved, stopped) = recon::watched(cancel, progress, here, |counted| {
         recon::remembered(counted, |walking| match ack {
@@ -526,11 +558,13 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
         Err(e) => return Err(e.into()),
     };
     reviewed.outcome = outcome;
-    with_marks_cleared(store, reviewed, &shown)
+    reviewed.cleared = cleared;
+    Ok(reviewed)
 }
 
-/// The review's decision, returned once the awaiting-balance marks of the
-/// accounts in `shown` are cleared in one commit (`Keystore::clear_awaiting`).
+/// A decision that moves no index, returned once the awaiting-balance marks
+/// of the accounts in `shown` are cleared in one commit
+/// (`Keystore::clear_awaiting`).
 ///
 /// # Errors
 ///

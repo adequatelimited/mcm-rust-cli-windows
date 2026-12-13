@@ -2065,8 +2065,9 @@ fn reconcile_clears_the_mark_of_an_account_in_sync_beside_the_one_it_moves() {
 }
 
 /// `reconcile` reconciles the whole store, so it clears the mark of every
-/// marked account the chain shows, in one commit before its decision, and
-/// says so; an account still awaiting is not reported as diverged.
+/// marked account the chain shows, in one commit ahead of the advance it
+/// decides, and says so; an account still awaiting is not reported as
+/// diverged.
 #[test]
 fn reconcile_clears_the_mark_of_every_account_the_chain_shows() {
     let m = master();
@@ -2089,6 +2090,46 @@ fn reconcile_clears_the_mark_of_every_account_the_chain_shows() {
     assert_eq!(r.code, Code::Refused, "{}", r.text);
     assert_says(&r, "this account is awaiting balance", "the named refusal");
     assert!(!r.text.contains("One write was made"), "a review that cleared nothing reported a write:\n{}", r.text);
+}
+
+/// `reconcile` clears the marks of the accounts the chain showed ahead of
+/// its advance or rollback, so a clearing commit that fails moves no index:
+/// the page is the clearing failure, and in either direction the index on
+/// disk is where it was. The store holds the mark or does not, whole either
+/// way: the medium fails its first call after performing it.
+#[test]
+fn a_reconcile_whose_clearing_fails_says_so_and_moves_no_index() {
+    use mochimo_crypto::keystore::{Disk, Instrumented};
+    for (name, stored, cmd) in [
+        ("cli-reconcile-clearing-fails-advance", 0, Command::Reconcile { tag: TAG, advance_to: 2 }),
+        ("cli-reconcile-clearing-fails-rollback", 3, Command::Rollback { tag: TAG, rollback_to: 2 }),
+    ] {
+        let dir = ScratchDir::new(name);
+        let mut ks = Keystore::create_with(dir.path(), Instrumented::new(Disk), &keystore_harness::init())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let _durable = ks.adopt_master(&master()).unwrap_or_else(|e| panic!("{e}"));
+        let _added = mochimo_crypto::cli::add::add_account(&mut ks, 0, &master()).unwrap_or_else(|e| panic!("{e}"));
+        if stored > 0 {
+            let _receipt = ks.persist_advance_to(&TAG, chain::pos(stored)).unwrap_or_else(|e| panic!("{e}"));
+        }
+        // The next call to the medium, the clearing commit's first step,
+        // fails.
+        ks.medium_mut().stop_after(Some(1));
+        let r = cli::run(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(2), 5))])), &cmd);
+        assert_eq!(r.code, Code::Refused, "{name}:\n{}", r.text);
+        assert_says(&r, "the commit that clears its mark failed", name);
+        assert!(
+            !r.text.contains("advanced account") && !r.text.contains("rolled account"),
+            "{name}: the page reports a move:\n{}",
+            r.text
+        );
+        assert_eq!(stored_index(&dir), stored, "{name}: a failed clearing moved the index");
+        let (marks, version) = marked_on_disk(&dir);
+        assert!(
+            (marks == vec![TAG] && version == 5) || (marks.is_empty() && version == 4),
+            "{name}: the store is neither marked nor cleared, whole: {marks:?} at version {version}"
+        );
+    }
 }
 
 /// `discover` and `restore` ask the chain about held accounts too: an

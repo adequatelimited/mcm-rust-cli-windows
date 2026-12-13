@@ -1429,6 +1429,102 @@ fn a_clearing_commit_interrupted_at_every_step_leaves_the_mark_or_clears_it() {
     println!("  clearing walk: {old} interruption(s) left the mark and {new} cleared it; each next sighting clears it");
 }
 
+/// `reconcile` clears the marks of the accounts the chain showed in a
+/// commit of its own, ahead of the advance. Interrupted at each step of the
+/// two commits (`interruptions`, and on Windows each slot write left as it
+/// stood): a failed clearing is returned as `AwaitingMarkNotCleared` with
+/// the index where it was, the mark on disk or not; a failed advance after
+/// it is returned as itself, with the account unmarked, at its old index or,
+/// when the image reached disk before the failing step, the new one. No
+/// landing leaves the index moved with the mark standing, and none reports a
+/// clearing failure over a moved index.
+#[test]
+fn a_reconcile_interrupted_at_every_step_moves_no_index_ahead_of_its_clearing() {
+    use mochimo_crypto::cli::reconcile;
+    use mochimo_crypto::keystore::Instrumented;
+    let m = master();
+    let seed = |name: &str| {
+        let dir = ScratchDir::new(name);
+        let mut ks = Keystore::create_with(dir.path(), Instrumented::new(Disk), &keystore_harness::init())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let _ = ks.adopt_master(&m).unwrap_or_else(|e| panic!("{e}"));
+        let _added = mochimo_crypto::cli::add::add_account(&mut ks, 0, &m).unwrap_or_else(|e| panic!("{e}"));
+        ks.medium_mut().reset_calls();
+        (dir, ks)
+    };
+    // The seed was used on another install: the chain holds the account two
+    // keys on.
+    let chain = || MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(2), 5))]));
+    let (_control, mut ks) = seed("recon-reconcile-walk");
+    let reviewed = reconcile::advance_acknowledged(&mut ks, &chain(), &TAG, Some(&m), 2).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((reviewed.outcome, reviewed.cleared), (reconcile::Outcome::Advanced { index: 2 }, vec![TAG]));
+    let steps = ks.medium().calls().len();
+    assert!(steps >= 4, "the clearing and the advance made {steps} call(s)");
+    #[cfg(windows)]
+    let writes: Vec<usize> = ks
+        .medium()
+        .calls()
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(c, mochimo_crypto::keystore::Call::WriteSlot { .. }))
+        .map(|(k, _)| k + 1)
+        .collect();
+    drop(ks);
+
+    // A stop on Windows leaves every write whole, so the advance's own image
+    // is on disk whenever it fails; an advance that fails with the store as
+    // it stood is a slot write that never landed. The first write is torn in
+    // `interruptions` already.
+    #[cfg(windows)]
+    let torn: Vec<(String, Arm)> = writes
+        .into_iter()
+        .skip(1)
+        .map(|k| {
+            let arm: Arm = Box::new(move |i| {
+                i.tear_after(Some(k), Box::new(|stood: Option<&[u8]>, _frame: &[u8]| stood.map(<[u8]>::to_vec)))
+            });
+            (format!("write {k} that never landed"), arm)
+        })
+        .collect();
+    #[cfg(not(windows))]
+    let torn: Vec<(String, Arm)> = Vec::new();
+
+    let (mut clearing, mut unmoved, mut moved) = (0usize, 0usize, 0usize);
+    for (at, arm) in interruptions(steps).into_iter().chain(torn) {
+        let (dir, mut ks) = seed("recon-reconcile-walk-stop");
+        arm(ks.medium_mut());
+        let e = match reconcile::advance_acknowledged(&mut ks, &chain(), &TAG, Some(&m), 2) {
+            Ok(r) => panic!("{at}: an interrupted reconcile returned {:?}", r.outcome),
+            Err(e) => e,
+        };
+        assert!(matches!(ks.generation(), Err(Error::Poisoned { .. })), "{at}: the handle was not poisoned");
+        drop(ks);
+        let ks = reopen(&at, dir.path()).result.unwrap_or_else(|e| panic!("{at}: {e}"));
+        let index = ks
+            .view(&TAG)
+            .unwrap_or_else(|e| panic!("{e}"))
+            .unwrap_or_else(|| panic!("{at}: the account is gone"))
+            .wots_index
+            .get();
+        let marks = marked_tags(&ks);
+        let clearing_failed = matches!(e, Error::AwaitingMarkNotCleared { .. });
+        if !clearing_failed {
+            assert!(matches!(e, Error::Io { kind: std::io::ErrorKind::Interrupted, .. }), "{at}: {e:?}");
+        }
+        match (clearing_failed, index, marks.is_empty()) {
+            (true, 0, _) => clearing += 1,
+            (false, 0, true) => unmoved += 1,
+            (false, 2, true) => moved += 1,
+            _ => panic!("{at}: {e:?} with the index at {index} and the mark {marks:?}"),
+        }
+    }
+    assert!(clearing > 0 && unmoved > 0, "the walk did not reach both commits: {clearing} clearing, {unmoved} unmoved");
+    println!(
+        "  reconcile walk: {clearing} interruption(s) failed the clearing with no index moved, {unmoved} failed the \
+         advance with the account unmarked where it was, {moved} with it unmarked at the new index"
+    );
+}
+
 /// The mark's room is the wallet metadata's: `add` refuses by name, writing
 /// nothing, once the mark would push the section past its cap, and stores
 /// the account at the cap exactly.
