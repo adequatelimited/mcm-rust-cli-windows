@@ -260,10 +260,20 @@ pub fn decide<M: Medium, T: Transport>(
         _ => None,
     };
     // A named account that diverged is refused with its own report and no
-    // standing notice, which would repeat it.
+    // standing notice, which would repeat it. A named account awaiting
+    // balance is refused by name here, before any verb's own checks: those
+    // ask the node about the account and would refuse on its "account not
+    // found", or on the tip, in words that read as a fault. The wallet's own
+    // gate behind every acting method stays the backstop.
     if let Some(tag) = addressed {
         if let Some(d) = w.divergence_for(&tag) {
             return before_the_gate(Outcome::Diverged(Box::new(d.clone())));
+        }
+        if w.is_awaiting_balance(&tag) {
+            return Decided {
+                standing: w.diverged().to_vec(),
+                outcome: Outcome::Failed(Error::AwaitingBalance),
+            };
         }
     }
 

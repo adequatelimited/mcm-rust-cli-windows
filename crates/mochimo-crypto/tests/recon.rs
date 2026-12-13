@@ -988,6 +988,56 @@ fn every_acting_operation_on_an_awaiting_account_is_refused_by_name() {
     assert!(funded.is_ok(), "the funded sibling's plan was refused: {:?}", funded.err());
 }
 
+/// The planners behind the validator and staking verbs, the claim planner,
+/// and `reserve_and_sign` given a plan built in another session where the
+/// account is funded: each refuses an awaiting account with the named
+/// refusal, not with the node's "account not found" that a later read would
+/// meet, and the store does not move.
+#[test]
+fn the_validator_dust_proof_and_claim_planners_and_reserve_and_sign_refuse_an_awaiting_account() {
+    use mochimo_crypto::entitlement::OperatorSupplied;
+    use mochimo_crypto::mesh::spend::{DustProofOp, ValidatorOp};
+    let m = master();
+    let tag1 = tag1();
+    let a = access(&m);
+    let named = |what: &str, r: Result<mochimo_crypto::mesh::spend::SpendPlan, Error>| match r {
+        Err(Error::AwaitingBalance) => {}
+        Err(e) => panic!("{what} refused with another error: {e:?}"),
+        Ok(_) => panic!("{what} planned on an awaiting account"),
+    };
+
+    // Session 1: tag1 is funded there, so a plan for it exists.
+    let (_d1, ks1, _) = awaiting_pair("recon-awaiting-planners-funded");
+    let funded = Chain::new(&[(TAG, ChainState::At(addr_at(0), 5_000)), (tag1, ChainState::At(addr::from_implicit(&tag1), 9_000))]);
+    let w1 = Wallet::open(ks1, MeshClient::new(funded), Some(&m)).unwrap_or_else(|e| panic!("{e}"));
+    let foreign = w1
+        .plan(&tag1, &a, vec![Destination { tag: TAG, reference: [0; 16], amount: 1 }], MFEE, 0)
+        .unwrap_or_else(|e| panic!("{e}"));
+    drop(w1);
+
+    // Session 2: the same seed, tag1 answered not found, so it is awaiting.
+    let (_d2, ks2, _) = awaiting_pair("recon-awaiting-planners");
+    let absent = Chain::new(&[(TAG, ChainState::At(addr_at(0), 5_000)), (tag1, ChainState::Absent)]);
+    let mut w = Wallet::open(ks2, MeshClient::new(absent), Some(&m)).unwrap_or_else(|e| panic!("{e}"));
+    assert!(w.is_awaiting_balance(&tag1));
+    named("plan_validator", w.plan_validator(&tag1, &a, ValidatorOp::ClearDelegate, MFEE, 0));
+    named("plan_validator (set-delegate)", w.plan_validator(&tag1, &a, ValidatorOp::SetDelegate { delegate: TAG }, MFEE, 0));
+    named("plan_dust_proof", w.plan_dust_proof(&tag1, &a, DustProofOp::Unstake { network: 0 }, MFEE, 0));
+    named("plan_dust_proof (stake)", w.plan_dust_proof(&tag1, &a, DustProofOp::Stake { amount: 1, tier: 0, network: 0 }, MFEE, 0));
+    match w.plan_claim(&tag1, &a, 1, MFEE, 0, &OperatorSupplied { amount: 1_000 }) {
+        Err(Error::AwaitingBalance) => {}
+        Err(e) => panic!("plan_claim refused with another error: {e:?}"),
+        Ok(_) => panic!("plan_claim planned on an awaiting account"),
+    }
+    match w.reserve_and_sign(&foreign, access(&m)) {
+        Err(Error::AwaitingBalance) => {}
+        Err(e) => panic!("reserve_and_sign refused with another error: {e:?}"),
+        Ok(_) => panic!("reserve_and_sign signed for an awaiting account"),
+    }
+    let v = w.store().view(&tag1).unwrap_or_else(|e| panic!("{e}")).unwrap_or_else(|| panic!("gone"));
+    assert!(v.wots_index == WotsIndex::ZERO && v.pending.is_none(), "a refusal moved the store");
+}
+
 /// The stream id of `TAG` in the wallet's store, for a divergence the tests
 /// fabricate.
 fn ks_stream_of<M: mochimo_crypto::keystore::Medium, T: mochimo_crypto::mesh::Transport>(

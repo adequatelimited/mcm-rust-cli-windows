@@ -8467,6 +8467,52 @@ fn staking(action: args::StakingAction, resign: bool, forfeit: bool, unbound: bo
     })
 }
 
+/// Every acting verb on an awaiting account is refused with the named
+/// refusal before its own pre-checks run -- the validator verbs below and
+/// above the v4.1 trigger, and every staking verb -- so none reads like a
+/// node fault, nothing reaches the socket, and the cold key's position does
+/// not move.
+#[test]
+fn claim_delegate_and_staking_verbs_refuse_an_awaiting_account_by_name() {
+    use mochimo_crypto::mesh::spend::ValidatorOp;
+    let delegate = [0x44; ADDR_TAG_LEN];
+    let mut cases: Vec<(String, Command)> = Vec::new();
+    for (name, op) in [
+        ("claim", ValidatorOp::Claim { amount: 1_000 }),
+        ("set-delegate", ValidatorOp::SetDelegate { delegate }),
+        ("clear-delegate", ValidatorOp::ClearDelegate),
+    ] {
+        cases.push((name.to_string(), validator(op, false, Some(5_000))));
+    }
+    for (name, action) in [
+        ("stake", args::StakingAction::Stake { amount: 600 * MCM, tier: 0 }),
+        ("unstake", args::StakingAction::Unstake),
+        ("revoke", args::StakingAction::Revoke),
+        ("dust-proof claim", args::StakingAction::Claim { amount: 1_000 }),
+        ("dust-proof set-delegate", args::StakingAction::SetDelegate { delegate }),
+        ("dust-proof clear-delegate", args::StakingAction::ClearDelegate),
+    ] {
+        cases.push((name.to_string(), staking(action, false, false, false)));
+    }
+    for tip in [V40_TIP, V41_TIP] {
+        for (name, cmd) in &cases {
+            let (dir, ks) = marked_store("cli-awaiting-verbs");
+            let chain = Chain::new(&[(TAG, ChainState::Absent)]);
+            chain.set_tip(tip);
+            chain.stakes(TAG, chain::Staked::Nothing { block: tip });
+            chain.entitles(chain::Entitled::Amount(5_000, tip));
+            let log = chain.submit_log();
+            let r = cli::run(ks, MeshClient::new(chain), cmd);
+            assert_eq!(r.code, Code::Refused, "{name} at tip {tip} on an awaiting account did not refuse:\n{}", r.text);
+            assert_says(&r, "this account is awaiting balance", &format!("{name} at tip {tip}"));
+            assert!(!r.text.contains("could not be read"), "{name} at tip {tip} refused as a node fault:\n{}", r.text);
+            assert!(log.borrow().is_empty(), "{name} at tip {tip} reached the socket");
+            assert_eq!(stored_state(&dir), (0, false), "{name} at tip {tip} moved the key or reserved one");
+            assert_eq!(marked_on_disk(&dir), (vec![TAG], 5), "{name} at tip {tip} cleared or lost the mark");
+        }
+    }
+}
+
 /// `cmd` with its staking parameters changed by `f`.
 fn with(cmd: Command, f: impl FnOnce(&mut args::StakingTx)) -> Command {
     match cmd {
