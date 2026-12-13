@@ -120,7 +120,8 @@
 //!
 //! The record body, which holds imported roots and the master seed, is sealed
 //! with ChaCha20-Poly1305 under an Argon2id key derived from the password. A
-//! stolen `accounts.mks` alone yields nothing.
+//! stolen `accounts.mks` alone yields no key, record or metadata value; its
+//! length and version word show the store's shape (see `format`).
 //!
 //! Every rewrite copies the store into a new inode, and old inodes, journals
 //! and filesystem snapshots may keep superseded copies. Those are ciphertext

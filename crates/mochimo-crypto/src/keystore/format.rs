@@ -55,8 +55,17 @@
 //! # Plaintext, ciphertext and the tag
 //!
 //! `generation`, `count` and the master seed are encrypted, so a stolen file
-//! does not reveal how many accounts a wallet holds or how often it has been
-//! written. The header holds only what a reader needs before it can decrypt:
+//! does not reveal how often it has been written. Its length and version
+//! word do reveal its shape: ChaCha20 adds nothing to the plaintext and
+//! every field is fixed-width, so an image is `112 + 195 * count` bytes plus
+//! its wallet-meta section, and the plaintext version word says whether a
+//! section is there (5) or not (4). A version-4 image gives its account count
+//! exactly; a version-5 image gives `195 * count` plus the section's length,
+//! from which a reader who knows either learns the other; and copies of one
+//! store -- the two Windows slots, backups -- show by their lengths what
+//! each write added or removed. The section is not padded, so a consumer
+//! that wants a value's size hidden pads the value itself. The header holds
+//! only what a reader needs before it can decrypt:
 //! the KDF's identity and parameters, the salt and the nonce. As AAD they are
 //! authenticated, so rewriting `m_cost` down to make guessing cheap derives a
 //! different key and the tag fails. `read_header` bounds `m_cost`, `t_cost`
@@ -214,7 +223,7 @@ pub(crate) const META_NAME_MAX: usize = 255;
 /// (`max_image_len_is_the_cap_image_and_one_record_more_is_refused`).
 pub(crate) const MAX_IMAGE_LEN: usize =
     HEADER_LEN + BODY_HEADER_LEN + MAX_ACCOUNTS * RECORD_LEN + MAX_META_SECTION + TRAILER_LEN;
-/// The shortest image either read version produces: `image_len(0)`, an empty
+/// The shortest image any read version produces: `image_len(0)`, an empty
 /// store. `read_header` reports it as the `min` of its length `Range`.
 pub(crate) const MIN_IMAGE_LEN: usize = HEADER_LEN + BODY_HEADER_LEN + TRAILER_LEN;
 
@@ -1032,8 +1041,9 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
         let pending_flag = c.take::<1>("pending flag")?[0];
         let spent_index = u32::from_le_bytes(*c.take::<4>("spent_index")?);
         let digest = *c.take::<32>("digest")?;
-        // Figures exist only in a version-4 record. A version-3 record ends
-        // at the digest; its figures are absent (`None`), not zero.
+        // Figures exist in a version-4 or version-5 record. A version-3
+        // record ends at the digest; its figures are absent (`None`), not
+        // zero.
         let figures_bytes = if f.version == V3_VERSION {
             None
         } else {
@@ -1043,7 +1053,8 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
             Some((flag, reserved_balance, blk_to_live))
         };
 
-        // Canonical rules: the state byte is 0, 1 or 2 (2 only in version 4);
+        // Canonical rules: the state byte is 0, 1 or 2 (2 only in versions 4
+        // and 5);
         // every block field is zero when no block is occupied;
         // `spent_index + 1 == wots_index` when one is; the figures flag is 0
         // or 1, with zero figures when 0.
