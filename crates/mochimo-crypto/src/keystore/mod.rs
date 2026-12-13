@@ -1594,7 +1594,11 @@ impl<M: Medium> Keystore<M> {
     /// the offending byte, and for a value that would push the section past
     /// its 64 KiB cap; [`Error::MetaNameReserved`] for a name beginning
     /// [`RESERVED_META_PREFIX`]. A refused write changes nothing, on disk or
-    /// in memory. The errors any other keystore write can raise.
+    /// in memory. The errors any other keystore write can raise: a commit
+    /// that fails poisons the handle, as every failed commit does (module
+    /// doc, "Monotonic per tag"), so a failed edit ends the session's use of
+    /// this handle for settling and signing too, and the remedy is to drop
+    /// and reopen, never to retry.
     pub fn set_wallet_meta(&mut self, name: &str, value: &[u8]) -> Result<Durable> {
         checked_consumer_meta_name(name)?;
         let (generation, slots) = self.live()?;
@@ -1632,7 +1636,8 @@ impl<M: Medium> Keystore<M> {
     /// [`Error::Range`] for a name outside the rule,
     /// [`Error::MetaNameReserved`] for a name beginning
     /// [`RESERVED_META_PREFIX`], present or not, and the errors any other
-    /// keystore write can raise.
+    /// keystore write can raise, a failed commit poisoning the handle as
+    /// [`Keystore::set_wallet_meta`] describes.
     pub fn remove_wallet_meta(&mut self, name: &str) -> Result<()> {
         checked_consumer_meta_name(name)?;
         let (generation, slots) = self.live()?;
