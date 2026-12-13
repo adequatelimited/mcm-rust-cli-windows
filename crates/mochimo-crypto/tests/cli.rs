@@ -2181,6 +2181,65 @@ fn an_import_refused_by_a_failed_clearing_does_not_say_nothing_was_written() {
     assert_says(&r, "Nothing was written to the store.", "the SDK import refused before any write");
 }
 
+/// On Windows a clearing that leaves no wallet metadata ends by overwriting
+/// the store's older copy, the version-5 image it supersedes. Failed at that
+/// step, `status` refuses with the clearing failure, whose text names the
+/// case; the mark is already cleared on disk and the store is version 4,
+/// and running `status` again changes neither slot.
+#[cfg(windows)]
+#[test]
+fn a_clearing_failed_at_the_older_copy_is_named_and_running_again_changes_nothing() {
+    use mochimo_crypto::cli::reconcile;
+    use mochimo_crypto::keystore::{Call, Disk, Instrumented};
+    let m = master();
+    let seed = |name: &str| {
+        let dir = ScratchDir::new(name);
+        let mut ks = Keystore::create_with(dir.path(), Instrumented::new(Disk), &keystore_harness::init())
+            .unwrap_or_else(|e| panic!("{e}"));
+        let _durable = ks.adopt_master(&m).unwrap_or_else(|e| panic!("{e}"));
+        let _added = mochimo_crypto::cli::add::add_account(&mut ks, 0, &m).unwrap_or_else(|e| panic!("{e}"));
+        ks.medium_mut().reset_calls();
+        (dir, ks)
+    };
+    let shown = || MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 9))]));
+
+    // The control: the clearing's calls, and which one overwrites the older
+    // copy -- the second slot write.
+    let (_control, mut ks) = seed("cli-clearing-older-copy-control");
+    let _status = reconcile::status(&mut ks, &shown(), &TAG, Some(&m), None).unwrap_or_else(|e| panic!("{e}"));
+    let writes: Vec<usize> = ks
+        .medium()
+        .calls()
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(c, Call::WriteSlot { .. }))
+        .map(|(k, _)| k + 1)
+        .collect();
+    assert_eq!(writes.len(), 2, "the clearing did not write the new image and then the older copy: {:?}", ks.medium().calls());
+    drop(ks);
+
+    let (dir, mut ks) = seed("cli-clearing-older-copy");
+    ks.medium_mut().stop_after(Some(writes[1]));
+    let e = reconcile::status(&mut ks, &shown(), &TAG, Some(&m), None).err().unwrap_or_else(|| panic!("the failed overwrite was not reported"));
+    assert!(matches!(e, mochimo_crypto::Error::AwaitingMarkNotCleared { .. }), "{e:?}");
+    let text = e.to_string();
+    for needle in [
+        "On Windows a clearing that leaves no wallet metadata ends by overwriting the older of the store's two copies",
+        "the mark is already cleared",
+        "running the command again changes nothing",
+        "opens the store only after this build next writes to it",
+    ] {
+        assert!(text.contains(needle), "the clearing failure does not say {needle:?}:\n{text}");
+    }
+    drop(ks);
+    assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "the mark is not cleared on disk after the new image's flush");
+    let before = dir.slot_bytes();
+    let r = cli::run(reopen("older copy again", dir.path()).result.unwrap_or_else(|e| panic!("{e}")), shown(), &Command::Status { tag: TAG, scan_to: None });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert!(!r.text.contains("mark was cleared"), "a second run reported a clearing:\n{}", r.text);
+    assert_eq!(dir.slot_bytes(), before, "running status again wrote to the store");
+}
+
 /// `discover` and `restore` ask the chain about held accounts too: an
 /// account `add` stored that the node resolves has its mark cleared before
 /// the command returns, and each page says so instead of "nothing was

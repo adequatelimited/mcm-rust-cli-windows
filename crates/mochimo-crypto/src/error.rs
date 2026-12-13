@@ -269,7 +269,9 @@ pub enum Error {
     AwaitingMarkFull { marked: usize },
     /// The chain has shown an account the store held as awaiting balance,
     /// and the commit that clears its mark failed. The handle is poisoned,
-    /// as after every failed commit; `cause` is what failed.
+    /// as after every failed commit; `cause` is what failed. On Windows the
+    /// failed step can be the overwrite of the superseded copy, made once
+    /// the cleared image is on disk.
     AwaitingMarkNotCleared { cause: Box<Error> },
     /// An `OperatorAcknowledgement` does not name the tag and index the store
     /// is currently diverged by.
@@ -794,7 +796,11 @@ impl fmt::Display for Error {
                  after every failed commit, so nothing more is done with it here: memory and disk \
                  may disagree, and the write is not retried. Run the command again. The store \
                  holds the mark or does not, whole either way, and the next `balance` or `status` \
-                 that sees the account on the chain clears it"
+                 that sees the account on the chain clears it. On Windows a clearing that leaves no \
+                 wallet metadata ends by overwriting the older of the store's two copies, and if \
+                 that is the step that failed, the mark is already cleared: running the command \
+                 again changes nothing, and an older build of this wallet opens the store only \
+                 after this build next writes to it"
             ),
             Error::AcknowledgementDoesNotMatch => f.write_str(
                 "this acknowledgement does not name the divergence this store is in now. An \
