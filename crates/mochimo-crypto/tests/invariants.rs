@@ -4117,19 +4117,11 @@ fn startup_refuses_to_start_on_index_divergence() {
     assert!(matches!(div3, D::IndexMismatch { found: CP::Unlocated { .. }, .. }), "{div3:?}");
     cases += 1;
 
-    // (4) the ledger has no entry for the tag. The account sits past
-    // position 0 on purpose: at position 0 with no reservation the same
-    // chain answer is an *awaiting balance* account, which opens
-    // (`store_of_only_awaiting_accounts_opens_and_lists_them` in
-    // tests/recon.rs). A position past 0 keeps today's divergence, because
-    // the account has history here the chain does not show.
+    // (4) the ledger has no entry for the tag
     let d4 = ScratchDir::new("i4-absent");
-    let mut ks = store(d4.path());
-    let _ = ks.persist_advance_to(&TAG, pos(1)).unwrap_or_else(|e| panic!("{e}"));
-    drop(ks);
-    let ks = reopen("I4 absent", d4.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let ks = store(d4.path());
     let refusal4 = W::open(ks, MC::new(Chain::new(&[(TAG, ChainState::Absent)])), Some(&m))
-        .expect_err("an absent tag past position 0 must refuse");
+        .expect_err("an absent tag must refuse");
     assert!(matches!(refusal4.diverged[0], D::TagUnresolved { .. }));
     cases += 1;
 
@@ -9621,19 +9613,22 @@ fn impl_block(code: &str, header: &str) -> String {
 ///
 /// * no CLI file names `into_parts`, `persist_advance`,
 ///   `persist_advance_to`, `persist_rollback_to`, `sign_spend`,
-///   `resign_reserved`, or a raw signer port;
+///   `resign_reserved`, `set_wallet_meta`, `remove_wallet_meta`, or a raw
+///   signer port;
 /// * each store-writing name is permitted only in the pre-gate module that
-///   owns it: `add` in `create`, `restore` and `add` (the account it writes
-///   is an ordinary record, and the wallet partitions it at open),
-///   `Keystore::create` in `create`, and `advance_after_operator_review` and
-///   `rollback_after_operator_review` (the routes from a report to a moved
-///   index) in `reconcile`;
+///   owns it: `add` in `create` and `restore`; `add_awaiting` in `add` (the
+///   account it stores as new, with its awaiting-balance mark, in one
+///   commit); `clear_awaiting` in `reconcile`, `restore` and `discover` (the
+///   paths that ask the chain about held accounts without a wallet, clearing
+///   the mark of one the chain shows); `Keystore::create` in `create`; and
+///   `advance_after_operator_review` and `rollback_after_operator_review`
+///   (the routes from a report to a moved index) in `reconcile`;
 /// * every pre-gate module (`create`, `add`, `address`, `discover`,
 ///   `restore`, `reconcile`) names no `Wallet`.
 ///
 /// So no command holds a `Wallet` and a mutable store at once, and no
-/// command holding a mutable store signs. `restore` and `add` need
-/// [`Keystore::add`], which `Wallet` does not expose.
+/// command holding a mutable store signs. `restore` needs [`Keystore::add`]
+/// and `add` its marking form, which `Wallet` does not expose.
 ///
 /// Needles use the method-call spelling `.name(`, since `persist_advance` is
 /// a prefix of `persist_advance_to`; positive controls assert each needle
@@ -9666,8 +9661,19 @@ fn the_cli_cannot_reach_around_the_wallet() {
     ///
     /// `store_mut` is not listed because no such method exists; its absence
     /// is asserted over `wallet.rs` below.
-    const FORBIDDEN: [(&str, &str); 7] = [
+    const FORBIDDEN: [(&str, &str); 9] = [
         (".into_parts(", "takes the keystore back out of the gated type"),
+        (
+            ".set_wallet_meta(",
+            "writes the wallet metadata, which the command line has no command for; the \
+             library's own entry, the awaiting-balance mark, is written only by \
+             `add_awaiting` and `clear_awaiting`",
+        ),
+        (
+            ".remove_wallet_meta(",
+            "removes wallet metadata, which the command line has no command for; the \
+             awaiting-balance mark is cleared only by `clear_awaiting`, on the chain's answer",
+        ),
         (".persist_advance(", "reserves an index with no plan behind it"),
         (
             ".persist_advance_to(",
@@ -9689,8 +9695,13 @@ fn the_cli_cannot_reach_around_the_wallet() {
     /// member may write. `advance_after_operator_review(` has no leading dot:
     /// it is a free function in `recon` as well as a `Wallet` method, and
     /// either spelling outside `reconcile` is the defect.
-    const STORE_WRITERS: [(&str, &[&str]); 4] = [
-        (".add(", &["src/cli/create.rs", "src/cli/restore.rs", "src/cli/add.rs"]),
+    const STORE_WRITERS: [(&str, &[&str]); 6] = [
+        (".add(", &["src/cli/create.rs", "src/cli/restore.rs"]),
+        (".add_awaiting(", &["src/cli/add.rs"]),
+        (
+            ".clear_awaiting(",
+            &["src/cli/reconcile.rs", "src/cli/restore.rs", "src/cli/discover.rs"],
+        ),
         ("advance_after_operator_review(", &["src/cli/reconcile.rs"]),
         ("rollback_after_operator_review(", &["src/cli/reconcile.rs"]),
         ("Keystore::create", &["src/cli/create.rs"]),
@@ -9879,7 +9890,8 @@ fn the_cli_cannot_reach_around_the_wallet() {
             }
 
             // The `add` allow-list entry above is a text property too: it
-            // says `src/cli/add.rs` may name `.add(` and nothing else may.
+            // says `src/cli/add.rs` may name `.add_awaiting(` and nothing
+            // else may.
             // The thing that establishes the shipped binary actually drives
             // that path -- storing an account before it is funded, the
             // default and explicit indices, the duplicate refusal, and the

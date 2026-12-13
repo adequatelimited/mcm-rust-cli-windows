@@ -1,19 +1,30 @@
 // Copyright (c) 2026 Adequate Systems HK Limited
 // Licensed under the Mochimo Cryptocurrency Engine License Agreement 1.0; see LICENSE.md.
 
-//! `add [--account <N>]`: store a derived account before it is funded.
+//! `add [--account <N>]`: store a derived account as new, before it is
+//! funded.
 //!
 //! # Outside `Wallet::open`
 //!
 //! Like `create` and `restore`, this command holds a mutable store and so
 //! never names a `Wallet` (`invariants.rs`'s CLI containment scan checks
-//! this): it writes an ordinary account record through the keystore's
-//! insert-only [`Keystore::add`] and asks no node, so it works offline and
-//! air-gapped. The account it writes is an ordinary record — key position 0,
-//! no spend reservation — identical in kind to what `create` writes for
-//! account 0. The wallet's constructor partitions such an account as
-//! *awaiting balance* at open, inferred from the record and the chain's
-//! answer; nothing about the record marks it.
+//! this). It asks no node, so it works offline and air-gapped, and writes in
+//! one commit through the keystore's insert-only `add_awaiting`: an ordinary
+//! account record — key position 0, no spend reservation — and the account's
+//! tag in the store's awaiting-balance mark.
+//!
+//! # The mark
+//!
+//! The mark is the only thing that lets the wallet's constructor partition
+//! the account as *awaiting balance* while the chain answers *account not
+//! found* for it; an unmarked account at key position 0, such as the one
+//! `create` writes, is refused on that answer like any other. The mark is a
+//! reserved wallet-metadata entry, so a store that held no metadata becomes
+//! format version 5 with this commit, and builds that read version 4 and not
+//! 5 refuse it until the chain has shown every marked account and the mark
+//! is cleared (`Keystore::clear_awaiting`). This path is the only one that
+//! marks; the library's consumers reach it through [`add_derived`] and
+//! [`add_account`].
 //!
 //! # The default index
 //!
@@ -74,15 +85,13 @@ pub enum Stored {
 ///
 /// The pre-check derives only the tag ([`crate::derive::derive_account_tag`],
 /// a hash over the first key), so a refused `add` never pays for the full
-/// account derivation. [`Keystore::add`] remains the backstop: it is
+/// account derivation, and an account already stored is neither written nor
+/// marked. [`Keystore::add_awaiting`] remains the backstop: it is
 /// insert-only, and the pre-check only makes the refusal name the record.
 ///
 /// # Errors
 ///
-/// [`Error::Exists`] for an account the store already holds, should the
-/// pre-check and the write race the store's contents between them; the
-/// store's other refusals for a store that cannot be written or a record
-/// whose identity the master does not reproduce.
+/// The errors of [`add_account`].
 pub fn add_derived<M: Medium>(
     store: &mut Keystore<M>,
     account_index: u32,
@@ -121,18 +130,23 @@ pub fn next_account_index<M: Medium>(store: &Keystore<M>) -> Result<u32> {
     }
 }
 
-/// Derive account `account` from `master` and store it, before it is funded.
+/// Derive account `account` from `master` and store it as new, before it is
+/// funded: the record and its awaiting-balance mark in one commit (module
+/// doc, "The mark").
 ///
-/// The write is [`Keystore::add`]'s, insert-only: it refuses a tag, an
-/// imported root or a key stream the store already holds. [`add_derived`]'s
-/// pre-check names the already-stored account for the page; the store's own
-/// refusal is the backstop behind it.
+/// The write is [`Keystore::add_awaiting`]'s, insert-only: it refuses a tag,
+/// an imported root or a key stream the store already holds, exactly as
+/// [`Keystore::add`] does. [`add_derived`]'s pre-check names the
+/// already-stored account for the page; the store's own refusal is the
+/// backstop behind it.
 ///
 /// # Errors
 ///
-/// [`Error::Exists`] for an account the store already holds; the store's
-/// other refusals for a store that cannot be written or a record whose
-/// identity the master does not reproduce.
+/// [`Error::Exists`] for an account the store already holds;
+/// [`Error::AwaitingMarkFull`] when the mark has no room for another tag;
+/// the store's other refusals for a store that cannot be written or a
+/// record whose identity the master does not reproduce. Nothing is written
+/// on any of them.
 pub fn add_account<M: Medium>(
     store: &mut Keystore<M>,
     account_index: u32,
@@ -147,7 +161,7 @@ pub fn add_account<M: Medium>(
     // write, so a page that cannot be printed is refused before the store
     // changes.
     let address = crate::recon::derived_address_at(master, account_index, WotsIndex::ZERO);
-    store.add(account)?;
+    store.add_awaiting(account)?;
     Ok(Added {
         account: account_index,
         tag,

@@ -176,7 +176,7 @@ pub mod sign;
 mod slots;
 pub mod spend;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, TryLockError};
 #[cfg(windows)]
 use std::fs;
@@ -221,6 +221,49 @@ fn checked_consumer_meta_name(name: &str) -> Result<()> {
         return Err(Error::MetaNameReserved);
     }
     Ok(())
+}
+
+/// The reserved wallet-metadata name of the awaiting-balance mark: the tags
+/// of the accounts [`Keystore::add_awaiting`] stored as new and no command
+/// has since seen the chain show, 20 bytes each, strictly ascending. The
+/// entry exists only while it names an account.
+pub(crate) const AWAITING_MARK: &str = "mochimo-crypto.awaiting";
+
+/// The tags the awaiting-balance mark in `meta` names; empty when there is
+/// no mark.
+///
+/// # Errors
+///
+/// [`Error::Corrupt`], at the offset within the value, for a value that is
+/// not a whole number of tags in strictly ascending order. Only a writer
+/// other than this library produces one.
+fn marks_in(meta: &WalletMeta) -> Result<BTreeSet<Tag>> {
+    let mut tags = BTreeSet::new();
+    let Some(value) = meta.get(AWAITING_MARK) else {
+        return Ok(tags);
+    };
+    let (whole, rest) = value.as_chunks::<{ crate::consts::ADDR_TAG_LEN }>();
+    if !rest.is_empty() {
+        return Err(Error::Corrupt {
+            what: "awaiting-balance mark is not a whole number of tags",
+            offset: value.len() - rest.len(),
+        });
+    }
+    for (n, tag) in whole.iter().enumerate() {
+        if tags.last().is_some_and(|last| last >= tag) {
+            return Err(Error::Corrupt {
+                what: "awaiting-balance mark is not strictly ascending",
+                offset: n * crate::consts::ADDR_TAG_LEN,
+            });
+        }
+        tags.insert(*tag);
+    }
+    Ok(tags)
+}
+
+/// The awaiting-balance mark's value for `tags`: each tag, ascending.
+fn mark_value(tags: &BTreeSet<Tag>) -> Vec<u8> {
+    tags.iter().flat_map(|t| t.iter().copied()).collect()
 }
 
 /// Evidence that the commit's durable steps completed: on Unix all four,
@@ -1112,7 +1155,41 @@ impl<M: Medium> Keystore<M> {
     /// A store with no master seed accepts a derived account's stored
     /// identity; it cannot sign for that account until a master is present,
     /// and `sign_spend` re-derives it then.
+    ///
+    /// The account is not marked as awaiting balance: that is
+    /// [`Keystore::add_awaiting`]'s, which only the `add` command's path
+    /// calls. The wallet therefore refuses an account added here while the
+    /// chain answers *account not found* for it, as it refuses every
+    /// unexplained account.
     pub fn add(&mut self, account: Account) -> Result<()> {
+        self.add_marked(account, false)
+    }
+
+    /// [`Keystore::add`], with the account's tag put in the awaiting-balance
+    /// mark in the same commit, so the record and its mark are on disk
+    /// together or not at all. The mark is what lets the wallet partition the
+    /// account as awaiting balance while the chain answers *account not
+    /// found* for it (see `wallet`'s module documentation), and only the
+    /// `add` command's path ([`crate::cli::add::add_account`]) calls this.
+    ///
+    /// The mark is wallet metadata, so a store that held none is sealed as
+    /// version 5 from this commit and [`Keystore::upgraded_from`] reports the
+    /// crossing; the mark leaves with the last account the chain shows
+    /// ([`Keystore::clear_awaiting`]).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Keystore::add`]; [`Error::AwaitingMarkFull`] when the
+    /// mark has no room for another tag within the metadata section's cap;
+    /// and [`Error::Corrupt`] when the mark already in the store cannot be
+    /// read. Nothing is written on any of them.
+    pub(crate) fn add_awaiting(&mut self, account: Account) -> Result<()> {
+        self.add_marked(account, true)
+    }
+
+    /// The commit behind [`Keystore::add`] and [`Keystore::add_awaiting`]:
+    /// the account, and when `mark`, its tag in the awaiting-balance mark.
+    fn add_marked(&mut self, account: Account, mark: bool) -> Result<()> {
         let tag = account.tag();
         let (generation, slots) = self.live()?;
         if slots.contains_key(&tag) {
@@ -1140,7 +1217,18 @@ impl<M: Medium> Keystore<M> {
             max: u64::MAX - 1,
             got: generation,
         })?;
-        let image = self.seal(&Self::records_with(slots, None, Some((&account, tag))), next_gen, &self.meta)?;
+        // The metadata this commit seals: the store's own, or a prospective
+        // map with the tag in the mark. Memory is never changed before a
+        // commit returns `Ok`.
+        let marked = match mark {
+            true => Some(self.meta_marking(tag)?),
+            false => None,
+        };
+        let image = self.seal(
+            &Self::records_with(slots, None, Some((&account, tag))),
+            next_gen,
+            marked.as_ref().unwrap_or(&self.meta),
+        )?;
         let _durable: Durable = self.commit(&image)?;
         let (g, slots) = self.live_mut()?;
         *g = next_gen;
@@ -1152,7 +1240,102 @@ impl<M: Medium> Keystore<M> {
                 settled: None,
             },
         );
+        if let Some(meta) = marked {
+            self.meta = meta;
+        }
         Ok(())
+    }
+
+    /// The wallet metadata with `tag` added to the awaiting-balance mark.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AwaitingMarkFull`] when the section would pass its cap, and
+    /// [`Error::Corrupt`] for a mark that cannot be read.
+    fn meta_marking(&self, tag: Tag) -> Result<WalletMeta> {
+        let mut tags = marks_in(&self.meta)?;
+        let marked = tags.len();
+        tags.insert(tag);
+        let mut meta = self.meta.clone();
+        meta.insert(AWAITING_MARK.to_owned(), mark_value(&tags));
+        match format::meta_section_len(&meta) {
+            Some(len) if len <= format::MAX_META_SECTION => Ok(meta),
+            _ => Err(Error::AwaitingMarkFull { marked }),
+        }
+    }
+
+    /// The accounts the awaiting-balance mark names: those
+    /// [`Keystore::add_awaiting`] stored as new that no command has since
+    /// seen the chain show. Empty when the store holds no mark.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Poisoned`] after a failed commit, and [`Error::Corrupt`] for
+    /// a mark that is not a whole number of tags in strictly ascending order,
+    /// which only a writer other than this library produces. Every caller
+    /// then holds no account as awaiting, the base partition.
+    pub(crate) fn awaiting_marks(&self) -> Result<BTreeSet<Tag>> {
+        self.live()?;
+        marks_in(&self.meta)
+    }
+
+    /// Take the accounts in `shown` out of the awaiting-balance mark, in one
+    /// commit, because the chain has shown each of them. `Wallet::open` and
+    /// every command-line path that asks the chain without a wallet call
+    /// this before they return.
+    ///
+    /// A tag the mark does not name is passed over, and when the mark names
+    /// none of `shown` (or cannot be read, so names none) nothing is
+    /// written. Taking out the last tag removes the entry, so a store whose
+    /// metadata held only the mark is sealed as version 4 again, the
+    /// superseded Windows slot made vacant as [`Keystore::remove_wallet_meta`]
+    /// does. Returns the tags this commit took out, in tag order.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AwaitingMarkNotCleared`], carrying the cause, when the commit
+    /// could not be made. The handle is poisoned then, as after every failed
+    /// commit, whichever step failed, so the operation that asked refuses.
+    pub(crate) fn clear_awaiting(&mut self, shown: &[Tag]) -> Result<Vec<Tag>> {
+        let not_cleared = |cause: Error| Error::AwaitingMarkNotCleared { cause: Box::new(cause) };
+        self.live().map_err(not_cleared)?;
+        let Ok(mut tags) = marks_in(&self.meta) else {
+            return Ok(Vec::new());
+        };
+        let mut cleared: Vec<Tag> = shown.iter().copied().filter(|t| tags.remove(t)).collect();
+        if cleared.is_empty() {
+            return Ok(cleared);
+        }
+        cleared.sort_unstable();
+        let mut meta = self.meta.clone();
+        if tags.is_empty() {
+            meta.remove(AWAITING_MARK);
+        } else {
+            meta.insert(AWAITING_MARK.to_owned(), mark_value(&tags));
+        }
+        let sealed = self.live().and_then(|(generation, slots)| {
+            let next_gen = generation.checked_add(1).ok_or(Error::Range {
+                what: "keystore generation",
+                min: 0,
+                max: u64::MAX - 1,
+                got: generation,
+            })?;
+            Ok((next_gen, self.seal(&Self::records_with(slots, None, None), next_gen, &meta)?))
+        });
+        let (next_gen, image) = match sealed {
+            Ok(sealed) => sealed,
+            // Nothing was written, but the caller's rule is a poisoned
+            // handle on any failure here, as after a failed commit.
+            Err(e) => {
+                self.state = State::Poisoned(e.clone());
+                return Err(not_cleared(e));
+            }
+        };
+        let _durable: Durable = self.commit(&image).map_err(not_cleared)?;
+        let (g, _) = self.live_mut().map_err(not_cleared)?;
+        *g = next_gen;
+        self.meta = meta;
+        Ok(cleared)
     }
 
     /// The stream identity an account's key material produces: from the root

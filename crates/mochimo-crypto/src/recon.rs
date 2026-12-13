@@ -640,6 +640,19 @@ impl Divergence {
         }
     }
 
+    /// Whether the node answered with a ledger entry for this account's tag:
+    /// an index mismatch or an unexplained reservation, each of which names
+    /// the address the chain holds. Every other divergence is a tag the node
+    /// did not resolve, a node that gave no answer, or a comparison that did
+    /// not run. A reconciled account was shown by the chain too; with this,
+    /// that is what clears an awaiting-balance mark.
+    pub(crate) fn chain_showed_the_tag(&self) -> bool {
+        matches!(
+            self,
+            Divergence::IndexMismatch { .. } | Divergence::ReservationUnexplained { .. }
+        )
+    }
+
     /// Whether this report's diagnostic walk was ended by a [`Cancel`]. Such a
     /// report is incomplete, so operations returning [`Unfinished`] answer it
     /// as `Cancelled`.
@@ -855,6 +868,12 @@ impl fmt::Display for Divergence {
                  remove the account from this store.",
                 hex20(tag),
             ),
+            // The comparison ran and the chain showed the account; what
+            // failed is the write that records it, so the report says that.
+            Divergence::CannotReconcile {
+                tag,
+                cause: cause @ Error::AwaitingMarkNotCleared { .. },
+            } => write!(f, "account {}: {cause}.", hex20(tag)),
             Divergence::CannotReconcile { tag, cause } => write!(
                 f,
                 "account {}: reconciliation failed before it could compare anything ({cause}).\n  \
@@ -1144,6 +1163,12 @@ impl fmt::Display for RestoreFailure {
                  no index is assumed.",
                 hex20(tag),
             ),
+            // The account was held and not written; what failed is the
+            // commit clearing its awaiting-balance mark.
+            RestoreFailure::CannotStore {
+                tag,
+                cause: cause @ Error::AwaitingMarkNotCleared { .. },
+            } => write!(f, "restore of account {}: {cause}.", hex20(tag)),
             RestoreFailure::CannotStore { tag, cause } => write!(
                 f,
                 "restore of account {}: the chain named its index but the store refused the \
@@ -1293,18 +1318,21 @@ pub fn restore_sdk_account_index_with<T: Transport>(
     }
 }
 
-/// The address an account stored before it is funded presents at key
-/// position 0, or `None` when the account is not in that shape.
+/// The address an account the wallet may hold as awaiting balance presents
+/// at key position 0, or `None` when the account does not qualify.
 ///
-/// The shape is the whole criterion: stored key position 0, no open spend
-/// reservation, no retained settled block. The chain's answer — the
-/// *account not found* the caller already holds as
-/// [`Divergence::TagUnresolved`] — is the other half of the inference. A
-/// store read that fails here keeps the divergence, because an account whose
-/// record cannot be read and whose address cannot be derived is not one to
-/// calm down about.
+/// It qualifies only when `add` stored it as new on this install and no
+/// command has seen the chain show it since — the store's awaiting-balance
+/// mark names its tag — and its record is still in the shape `add` wrote:
+/// stored key position 0, no open spend reservation, no retained settled
+/// block. The chain's answer — the *account not found* the caller already
+/// holds as [`Divergence::TagUnresolved`] — is the third condition. An
+/// unmarked account, whatever its shape, keeps the divergence and its
+/// report, and so does an account whose mark or record cannot be read or
+/// whose address cannot be derived: nothing that cannot be established is
+/// calmed down about.
 ///
-/// The wallet's constructor and the CLI's acknowledged recovery path both
+/// The wallet's constructor, `status` and the acknowledged recovery path all
 /// call this, so the awaiting-balance partition is inferred from one
 /// predicate wherever it is inferred at all.
 pub(crate) fn awaiting_balance_candidate<M: Medium>(
@@ -1312,6 +1340,9 @@ pub(crate) fn awaiting_balance_candidate<M: Medium>(
     tag: &Tag,
     access: &KeyAccess<'_>,
 ) -> Option<Address> {
+    if !store.awaiting_marks().is_ok_and(|marks| marks.contains(tag)) {
+        return None;
+    }
     let view = store.view(tag).ok().flatten()?;
     let at_zero = view.wots_index == WotsIndex::ZERO;
     if at_zero && view.pending.is_none() && view.settled.is_none() {

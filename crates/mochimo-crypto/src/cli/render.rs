@@ -38,6 +38,49 @@ fn upgrade(upgraded: Upgraded) -> String {
     }
 }
 
+/// The note `add` prints when the account's awaiting-balance mark raised
+/// the store's format version. From version 4 the mark is the store's only
+/// wallet metadata, so the version falls back once the mark is cleared, and
+/// the note says when; any other crossing gets [`upgrade`]'s note.
+fn added_upgrade(upgraded: Upgraded) -> String {
+    match upgraded {
+        Some(Upgrade { from, to }) if to > from && from == crate::keystore::format::V4_VERSION => format!(
+            "\n\nThis store is now format version {to}; it was version {from} until this command. It \
+             stays version {to} while an account added here waits for the chain to show it: an older \
+             build of this wallet, one that reads version {from} and not {to}, will not open it until \
+             the chain has shown every such account and this wallet has cleared its mark -- the first \
+             command that sees the account on the chain does -- and so long as nothing else is kept \
+             in the wallet metadata. Nothing was retyped and nothing needs to be."
+        ),
+        other => upgrade(other),
+    }
+}
+
+/// What a page says when the command cleared the awaiting-balance mark of
+/// the account it is about, because the chain showed it.
+const MARK_CLEARED: &str = "the chain has shown this account, which `add` stored as new on this \
+     install, so its awaiting-balance mark was cleared -- the one write made for it here -- and it \
+     is an ordinary account from now on";
+
+/// What a restore or an import says about an account the store already held
+/// at the index the chain names: nothing added or moved, and the mark
+/// cleared when the account had one.
+fn held_in_place(stored: u32, cleared: bool) -> String {
+    match cleared {
+        false => format!("already in the store, at that same index {stored}; nothing was written"),
+        true => format!("already in the store, at that same index {stored}; nothing was added or moved, and {MARK_CLEARED}"),
+    }
+}
+
+/// The sentence a held account's not-moved line ends with when the chain's
+/// answer cleared its mark; empty otherwise.
+fn cleared_beside(cleared: bool) -> String {
+    match cleared {
+        false => String::new(),
+        true => format!(" Separately, {MARK_CLEARED}."),
+    }
+}
+
 fn balance(accounts: &[AccountLine], awaiting: &[AwaitingBalance]) -> Report {
     if accounts.is_empty() && awaiting.is_empty() {
         return Report::ok("no accounts in this store.".into());
@@ -204,7 +247,7 @@ fn outcome(outcome: &Outcome) -> Report {
             )),
         },
 
-        Outcome::Added(added) => {
+        Outcome::Added { added, upgraded } => {
             let dest = match destination(&added.tag) {
                 Ok(d) => d,
                 Err(e) => return cannot_render(&added.tag, &e),
@@ -220,9 +263,10 @@ fn outcome(outcome: &Outcome) -> Report {
                  destination again. The first reconciliation that shows the account on the chain -- \
                  `balance`, `status <destination>` -- makes it an ordinary account, and nothing needs \
                  to be flipped. Until then every acting command refuses it with \"this account is \
-                 awaiting balance\".",
+                 awaiting balance\".{}",
                 added.account,
-                hex_bytes(&added.address)
+                hex_bytes(&added.address),
+                added_upgrade(*upgraded)
             ))
         }
 
@@ -230,6 +274,7 @@ fn outcome(outcome: &Outcome) -> Report {
             account,
             found,
             held_at,
+            cleared,
             upgraded,
         } => {
             let restored_tag = match destination(&found.tag) {
@@ -238,19 +283,17 @@ fn outcome(outcome: &Outcome) -> Report {
             };
             let what = match held_at {
                 None => "added to the store at that index, in one write".to_string(),
-                Some(stored) if *stored == found.index => format!(
-                    "already in the store, at that same index {}; nothing was written",
-                    stored.get()
-                ),
+                Some(stored) if *stored == found.index => held_in_place(stored.get(), *cleared),
                 Some(stored) => format!(
                     "ALREADY IN THE STORE, at index {} -- and NOT moved. Restore builds an \
                      account the store lacks; moving one it holds is reconciliation, which \
                      shows you the whole store's report first. Run `status 0x{}` to see it and \
-                     `reconcile 0x{} --advance-to {}` to act on it.",
+                     `reconcile 0x{} --advance-to {}` to act on it.{}",
                     stored.get(),
                     hex_bytes(&found.tag),
                     hex_bytes(&found.tag),
-                    found.index.get()
+                    found.index.get(),
+                    cleared_beside(*cleared)
                 ),
             };
             Report::ok(format!(
@@ -407,7 +450,17 @@ fn outcome(outcome: &Outcome) -> Report {
              {SUBMIT_NOTHING}"
         )),
 
-        Outcome::Status { tag, status } => status_page(tag, status),
+        Outcome::Status {
+            tag,
+            status,
+            cleared,
+        } => {
+            let mut page = status_page(tag, status);
+            if *cleared && page.code == Code::Ok {
+                page.text.push_str(&format!("\n\nOne write was made: {MARK_CLEARED}."));
+            }
+            page
+        }
         Outcome::StatusAwaiting { tag, address } => match destination(tag) {
             Err(e) => cannot_render(tag, &e),
             Ok(dest) => Report::ok(format!(
@@ -423,11 +476,19 @@ fn outcome(outcome: &Outcome) -> Report {
                 hex_bytes(address)
             )),
         },
-        Outcome::StatusDiverged { tag, divergence } => match destination(tag) {
+        Outcome::StatusDiverged {
+            tag,
+            divergence,
+            cleared,
+        } => match destination(tag) {
             Err(e) => cannot_render(tag, &e),
             Ok(dest) => Report::ok(format!(
                 "{dest}\n  state    DIVERGED -- every operation on this account is refused \
-                 until it is reconciled. Other accounts in this store are not. Nothing was changed.\n\n{divergence}{}",
+                 until it is reconciled. Other accounts in this store are not. {}\n\n{divergence}{}",
+                match cleared {
+                    false => "Nothing was changed.".to_string(),
+                    true => format!("Nothing was changed but this: {MARK_CLEARED}."),
+                },
                 super::next_steps(core::slice::from_ref(&**divergence))
             )),
         },
@@ -440,7 +501,7 @@ fn outcome(outcome: &Outcome) -> Report {
             upgraded,
         } => reconciled(tag, *to, reviewed, *upgraded),
 
-        Outcome::Discovered { sweep } => discovered(sweep),
+        Outcome::Discovered { sweep, cleared } => discovered(sweep, cleared),
         Outcome::DiscoverNeedsMaster => Report::refused(
             "this store holds no master seed (its accounts are imported), so no account index \
              can be derived from it and there is nothing to sweep; `address` with no argument \
@@ -511,7 +572,12 @@ fn outcome(outcome: &Outcome) -> Report {
              Nothing was written."
                 .into(),
         ),
-        Outcome::Imported { account, found, held_at } => imported(*account, found, held_at.as_ref()),
+        Outcome::Imported {
+            account,
+            found,
+            held_at,
+            cleared,
+        } => imported(*account, found, held_at.as_ref(), *cleared),
         Outcome::ImportRefused { account, failure } => Report::refused(format!(
             "import of SDK account {account}: {failure}\n  Nothing was written to the store."
         )),
@@ -521,7 +587,8 @@ fn outcome(outcome: &Outcome) -> Report {
             recorded,
             found,
             held_at,
-        } => extension_imported(*account_index, *recorded, found, held_at.as_ref()),
+            cleared,
+        } => extension_imported(*account_index, *recorded, found, held_at.as_ref(), *cleared),
         Outcome::ExtensionImportRefused { tag, failure } => Report::refused(format!(
             "import of the export's account for 0x{}: {failure}\n  Nothing was written to the store, \
              and nothing the export decrypted to was written anywhere.",
@@ -873,6 +940,7 @@ fn imported(
     account: u32,
     found: &crate::recon::RestoredAccount,
     held_at: Option<&crate::account::WotsIndex>,
+    cleared: bool,
 ) -> Report {
     let dest = match destination(&found.tag) {
         Ok(d) => d,
@@ -880,14 +948,13 @@ fn imported(
     };
     let what = match held_at {
         None => "added to the store at that index, in one write, as an SDK account".to_string(),
-        Some(stored) if *stored == found.index => {
-            format!("already in the store, at that same index {}; nothing was written", stored.get())
-        }
+        Some(stored) if *stored == found.index => held_in_place(stored.get(), cleared),
         Some(stored) => format!(
             "ALREADY IN THE STORE, at index {} -- and NOT moved. Run `status 0x{}` to see the \
-             whole report.",
+             whole report.{}",
             stored.get(),
-            hex_bytes(&found.tag)
+            hex_bytes(&found.tag),
+            cleared_beside(cleared)
         ),
     };
     Report::ok(format!(
@@ -906,6 +973,7 @@ fn extension_imported(
     recorded: crate::account::WotsIndex,
     found: &crate::recon::RestoredAccount,
     held_at: Option<&crate::account::WotsIndex>,
+    cleared: bool,
 ) -> Report {
     let dest = match destination(&found.tag) {
         Ok(d) => d,
@@ -913,13 +981,12 @@ fn extension_imported(
     };
     let what = match held_at {
         None => "added to the store at that index, in one write, as an imported account".to_string(),
-        Some(stored) if *stored == found.index => {
-            format!("already in the store, at that same index {}; nothing was written", stored.get())
-        }
+        Some(stored) if *stored == found.index => held_in_place(stored.get(), cleared),
         Some(stored) => format!(
-            "ALREADY IN THE STORE, at index {} -- and NOT moved. Run `status 0x{}` to see the whole report.",
+            "ALREADY IN THE STORE, at index {} -- and NOT moved. Run `status 0x{}` to see the whole report.{}",
             stored.get(),
-            hex_bytes(&found.tag)
+            hex_bytes(&found.tag),
+            cleared_beside(cleared)
         ),
     };
     let disagreed = if recorded == found.index {
@@ -1589,6 +1656,22 @@ fn reconciled(
         }
         r
     };
+    // The one write a review can make before its decision: clearing the
+    // awaiting-balance marks of accounts the chain showed.
+    let (report, nothing) = match reviewed.cleared.as_slice() {
+        [] => (report, "Nothing was written."),
+        cleared => (
+            format!(
+                "{report}One write was made before this decision: the chain has shown {} \
+                 account(s) that `add` stored as new on this install ({}), so their \
+                 awaiting-balance marks were cleared, and each is an ordinary account from now \
+                 on.\n\n",
+                cleared.len(),
+                cleared.iter().map(|t| format!("0x{}", hex_bytes(t))).collect::<Vec<_>>().join(", ")
+            ),
+            "Nothing else was written.",
+        ),
+    };
     let others = reviewed.reports.iter().filter(|d| d.tag() != *tag).count();
     let still = if others > 0 {
         format!(
@@ -1619,21 +1702,21 @@ fn reconciled(
             "{report}This divergence has no advance to acknowledge. Advancing is only correct \
              when the chain is AHEAD of the local index, at an index the walk confirmed; the \
              report above says what the walk found, and for this account it walked indices 0 \
-             through {to} as well as the window. Nothing was written.{still}"
+             through {to} as well as the window. {nothing}{still}"
         )),
         Reconcile::NoAdvance { target: Some(t) } => Report::refused(format!(
             "{report}--advance-to {to} does not match the index this divergence reports \
-             ({t}). Type the number in the report above. Nothing was written.{still}"
+             ({t}). Type the number in the report above. {nothing}{still}"
         )),
         Reconcile::NoRollback { target: None } => Report::refused(format!(
             "{report}This divergence has no rollback to acknowledge. Rolling back is only for an \
              account the chain shows BEHIND the local index, at an index the walk confirmed; the \
              report above says what the walk found, and for this account it walked indices 0 \
-             through {to} as well as the window. Nothing was written.{still}"
+             through {to} as well as the window. {nothing}{still}"
         )),
         Reconcile::NoRollback { target: Some(t) } => Report::refused(format!(
             "{report}--rollback-to {to} does not match the index this divergence reports \
-             ({t}). Nothing was written.{still}"
+             ({t}). {nothing}{still}"
         )),
         Reconcile::RolledBack { index } => Report::ok(format!(
             "{report}rolled account 0x{} back to index {index}. Index {index} was derived and its \
@@ -1655,7 +1738,7 @@ fn reconciled(
     }
 }
 
-fn discovered(sweep: &super::discover::Sweep) -> Report {
+fn discovered(sweep: &super::discover::Sweep, cleared: &[u32]) -> Report {
     let to = sweep.to;
     let mut rows = String::new();
     let mut unresolved: Vec<u32> = Vec::new();
@@ -1720,9 +1803,20 @@ fn discovered(sweep: &super::discover::Sweep) -> Report {
          `restore --account N`; an index it did not can be stored unfunded by `add --account N`, \
          which the next reconciliation promotes when the chain shows it. An index you expected \
          to see and do not is a reason to check the node and the seed, not a verdict.\n\n\
-         Nothing was written: no account was added, nothing reserved, nothing signed, and the \
-         store is unchanged.",
-        super::args::DISCOVER_MAX_TO
+         {}",
+        super::args::DISCOVER_MAX_TO,
+        match cleared {
+            [] => "Nothing was written: no account was added, nothing reserved, nothing signed, \
+                   and the store is unchanged."
+                .to_string(),
+            indices => format!(
+                "No account was added, nothing reserved and nothing signed. One write was made: \
+                 the node resolved account(s){}, which `add` stored as new on this install, so \
+                 the chain has shown them and their awaiting-balance marks were cleared. Each is \
+                 an ordinary account from now on.",
+                super::wrapped_indices(indices)
+            ),
+        }
     ));
     Report::ok(out)
 }

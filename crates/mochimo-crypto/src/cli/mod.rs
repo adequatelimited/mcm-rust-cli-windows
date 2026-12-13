@@ -202,7 +202,7 @@ pub fn decide<M: Medium, T: Transport>(
         // `discover` asks about tags the store does not hold and must run on
         // a store `Wallet::open` would refuse.
         Command::Discover { to } => {
-            return before_the_gate(cmd_discover(&store, &client, master, *to))
+            return before_the_gate(cmd_discover(store, &client, master, *to))
         }
         // Needs no store. The binary calls `run_submit` before opening one;
         // a store passed here is dropped unread.
@@ -219,7 +219,7 @@ pub fn decide<M: Medium, T: Transport>(
         Command::Blocks { count } => return before_the_gate(cmd_blocks(&client, *count)),
         Command::Mempool { count } => return before_the_gate(cmd_mempool(&client, *count)),
         Command::Status { tag, scan_to } => {
-            return before_the_gate(cmd_status(&store, &client, tag, master, *scan_to))
+            return before_the_gate(cmd_status(store, &client, tag, master, *scan_to))
         }
         Command::Reconcile { tag, advance_to } => {
             return before_the_gate(cmd_reconcile(store, &client, tag, master, *advance_to, Direction::Advance))
@@ -378,6 +378,7 @@ fn cmd_restore<M: Medium, T: Transport>(
             account,
             found: r.found,
             held_at: r.held_at,
+            cleared: r.cleared,
             upgraded: upgraded(&store),
         },
         Err(failure) => Outcome::RestoreRefused { account, failure },
@@ -399,6 +400,7 @@ pub fn run_import<M: Medium, T: Transport>(
             account,
             found: r.found,
             held_at: r.held_at,
+            cleared: r.cleared,
         },
         Err(failure) => Outcome::ImportRefused { account, failure },
     };
@@ -422,6 +424,7 @@ pub fn run_import_extension<M: Medium, T: Transport>(
             recorded: r.recorded,
             found: r.restored.found,
             held_at: r.restored.held_at,
+            cleared: r.restored.cleared,
         },
         Err(failure) => Outcome::ExtensionImportRefused { tag: *tag, failure },
     };
@@ -711,7 +714,10 @@ fn cmd_add<M: Medium>(mut store: Keystore<M>, master: Option<&Secret<SEED_LEN>>,
         },
     };
     match add::add_derived(&mut store, index, m) {
-        Ok(add::Stored::Added(added)) => Outcome::Added(added),
+        Ok(add::Stored::Added(added)) => Outcome::Added {
+            added,
+            upgraded: upgraded(&store),
+        },
         Ok(add::Stored::AlreadyStored {
             account,
             tag,
@@ -801,9 +807,11 @@ fn cmd_address_of_unstored_account<M: Medium>(
 /// searched, lists the indices the node resolved and those the store holds,
 /// and names the rest as not resolved (see `cli::discover`).
 ///
-/// The store is borrowed immutably; nothing is reserved, signed or written.
+/// The sweep borrows the store immutably, and nothing is reserved or
+/// signed. The one write is clearing the awaiting-balance mark of a held
+/// account the node resolved (`discover::clear_shown`).
 fn cmd_discover<M: Medium, T: Transport>(
-    store: &Keystore<M>,
+    mut store: Keystore<M>,
     client: &MeshClient<T>,
     master: Option<&Secret<SEED_LEN>>,
     to: u32,
@@ -811,8 +819,11 @@ fn cmd_discover<M: Medium, T: Transport>(
     let Some(master) = master else {
         return Outcome::DiscoverNeedsMaster;
     };
-    match discover::sweep(store, client, master, to) {
-        Ok(sweep) => Outcome::Discovered { sweep },
+    match discover::sweep(&store, client, master, to) {
+        Ok(sweep) => match discover::clear_shown(&mut store, &sweep) {
+            Ok(cleared) => Outcome::Discovered { sweep, cleared },
+            Err(e) => Outcome::Failed(e),
+        },
         Err(discover::SweepFailure::ChainUnreachable {
             account,
             searched,
@@ -853,32 +864,30 @@ fn cmd_accounts<M: Medium>(store: &Keystore<M>) -> Outcome {
 /// Exit 0 whenever the comparison produced an answer, including a
 /// divergence. Exit 3 when it could not run: the chain unreachable, no master
 /// for a derived account, or a tag the store does not hold.
+///
+/// An account awaiting balance -- the same partition `balance` makes, by
+/// `reconcile::status` -- gets the awaiting page rather than the DIVERGED
+/// one. A marked account the chain shows has its mark cleared before the
+/// page is made, and the page says so; a failed clearing commit is the
+/// page instead, exit 3.
 fn cmd_status<M: Medium, T: Transport>(
-    store: &Keystore<M>,
+    mut store: Keystore<M>,
     client: &MeshClient<T>,
     tag: &Tag,
     master: Option<&Secret<SEED_LEN>>,
     scan_to: Option<u32>,
 ) -> Outcome {
-    let compared = reconcile::account_status(store, client, tag, master, scan_to);
-    // The one divergence an awaiting account can produce is a fresh
-    // "account not found" -- the same answer the wallet's partition reads as
-    // awaiting balance. When the record's shape confirms the candidate
-    // (`recon::awaiting_balance_candidate`: position 0, no reservation, no
-    // retained settled block), the page is the calm one, not the DIVERGED
-    // header `balance` does not print for this account either. An account
-    // funded since the store was last read gets a real answer here and
-    // never reaches this branch, and an access failure keeps the
-    // divergence, since an account whose keys cannot be derived is not one
-    // to calm down about.
-    if let Err(Divergence::TagUnresolved { .. }) = &compared {
-        if let Ok(access) = crate::recon::access_for(store, tag, master) {
-            if let Some(address) = crate::recon::awaiting_balance_candidate(store, tag, &access) {
-                return Outcome::StatusAwaiting { tag: *tag, address };
+    match reconcile::status(&mut store, client, tag, master, scan_to) {
+        Ok(reconcile::Status::Awaiting(address)) => Outcome::StatusAwaiting { tag: *tag, address },
+        Ok(reconcile::Status::Compared { compared, cleared }) => {
+            let mut outcome = status_outcome(tag, compared);
+            if let Outcome::Status { cleared: c, .. } | Outcome::StatusDiverged { cleared: c, .. } = &mut outcome {
+                *c = cleared;
             }
+            outcome
         }
+        Err(e) => Outcome::Failed(e),
     }
-    status_outcome(tag, compared)
 }
 
 /// The `status` outcome for a [`reconcile::account_status`] result, public
@@ -892,7 +901,11 @@ fn cmd_status<M: Medium, T: Transport>(
 /// [`Outcome::StatusRefused`].
 pub fn status_outcome(tag: &Tag, compared: core::result::Result<AccountStatus, Divergence>) -> Outcome {
     match compared {
-        Ok(status) => Outcome::Status { tag: *tag, status },
+        Ok(status) => Outcome::Status {
+            tag: *tag,
+            status,
+            cleared: false,
+        },
         Err(Divergence::CannotReconcile {
             cause: Error::NoSuchAccount,
             ..
@@ -903,6 +916,7 @@ pub fn status_outcome(tag: &Tag, compared: core::result::Result<AccountStatus, D
         | Divergence::TagUnresolved { .. })) => Outcome::StatusDiverged {
             tag: *tag,
             divergence: Box::new(d),
+            cleared: false,
         },
         Err(d) => Outcome::StatusRefused {
             divergence: Box::new(d),

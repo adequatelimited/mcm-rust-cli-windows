@@ -19,11 +19,15 @@
 //! node said, and the output reports how many of the searched indices
 //! resolved rather than a count of accounts.
 //!
-//! # It writes nothing
+//! # It adds nothing
 //!
-//! The store is borrowed immutably. No wallet is constructed and nothing is
-//! reserved or signed, so like `address` and `restore` it does not go
-//! through `Wallet::open`.
+//! The sweep borrows the store immutably. No wallet is constructed and
+//! nothing is reserved or signed, so like `address` and `restore` it does not
+//! go through `Wallet::open`. The one write the command can make is
+//! [`clear_shown`]'s: a held account `add` stored as new that the node now
+//! resolves has been shown by the chain, so its awaiting-balance mark is
+//! cleared before the command returns, as on every path that asks the
+//! chain.
 
 use crate::account::{AccountKind, WotsIndex};
 use crate::addr::Tag;
@@ -167,6 +171,33 @@ fn sweep_asking<M: Medium, T: Transport, E: From<SweepFailure>>(
         });
     }
     Ok(Sweep { to, sightings })
+}
+
+/// Clear the awaiting-balance mark of every held account the sweep found
+/// resolved, in one commit, as every path that asks the chain does: the
+/// chain has shown each of them. Returns the account indices whose mark was
+/// cleared, ascending; an unmarked store is not written.
+///
+/// # Errors
+///
+/// [`Error::AwaitingMarkNotCleared`] when the commit failed; the store is
+/// poisoned then.
+pub(crate) fn clear_shown<M: Medium>(store: &mut Keystore<M>, sweep: &Sweep) -> core::result::Result<Vec<u32>, Error> {
+    let shown: Vec<Tag> = sweep
+        .sightings
+        .iter()
+        .filter(|s| s.entry.is_some() && s.held.is_some())
+        .map(|s| s.tag)
+        .collect();
+    let cleared = store.clear_awaiting(&shown)?;
+    let mut accounts: Vec<u32> = sweep
+        .sightings
+        .iter()
+        .filter(|s| cleared.contains(&s.tag))
+        .map(|s| s.account)
+        .collect();
+    accounts.sort_unstable();
+    Ok(accounts)
 }
 
 /// What the store records for `tag`, if anything. A store error is reported

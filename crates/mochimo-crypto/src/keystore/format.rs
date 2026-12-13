@@ -329,7 +329,7 @@ pub(crate) fn checked_meta_name(name: &str) -> Result<()> {
 
 /// The section length for `meta`, `None` on overflow: the `meta_count` word
 /// plus one `name_len | name | value_len | value` entry per pair.
-fn meta_section_len(meta: &WalletMeta) -> Option<usize> {
+pub(crate) fn meta_section_len(meta: &WalletMeta) -> Option<usize> {
     let mut total = 2usize;
     for (name, value) in meta {
         total = total.checked_add(1)?.checked_add(name.len())?.checked_add(2)?.checked_add(value.len())?;

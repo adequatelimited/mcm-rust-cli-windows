@@ -22,7 +22,7 @@
 //! never reach a signer; `invariants.rs::the_cli_cannot_reach_around_the_wallet`
 //! checks this.
 
-use crate::addr::Tag;
+use crate::addr::{Address, Tag};
 use crate::consts::SEED_LEN;
 use crate::keystore::{Keystore, Medium};
 use crate::mesh::{MeshClient, Transport};
@@ -47,6 +47,9 @@ pub fn scope_to(to: Option<u32>) -> ScanScope {
 /// `status`: the comparison `Wallet::open` makes, for one account, reported
 /// without refusing, including when the account is diverged.
 ///
+/// It only reads. [`status`] is the command's form, which also makes the
+/// awaiting-balance partition and clears a mark the chain has shown.
+///
 /// # Errors
 ///
 /// Returns the account's [`Divergence`] when it does not reconcile.
@@ -60,6 +63,57 @@ pub fn account_status<M: Medium, T: Transport>(
 ) -> core::result::Result<AccountStatus, Divergence> {
     let access = recon::access_for(store, tag, master)?;
     recon::reconcile_account_with(store, client, tag, &access, &scope_to(scan_to), &recon::Cancel::NEVER)
+}
+
+/// What [`status`] found for one account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// The comparison [`account_status`] makes, and whether this call
+    /// cleared the account's awaiting-balance mark because the chain showed
+    /// the account.
+    Compared {
+        compared: core::result::Result<AccountStatus, Divergence>,
+        cleared: bool,
+    },
+    /// The account is awaiting balance, as `Wallet::open` would partition
+    /// it: `add` stored it as new and it is still marked and at key position
+    /// 0, and the chain answered *account not found*. The address is the one
+    /// it presents at position 0, the one to fund.
+    Awaiting(Address),
+}
+
+/// `status` as the command runs it: [`account_status`], the
+/// awaiting-balance partition `Wallet::open` makes for the account, and the
+/// account's awaiting-balance mark cleared, in one commit before this
+/// returns, when the chain shows it — as every path that asks the chain
+/// does. An unmarked account is reported exactly as [`account_status`]
+/// reports it, and its store is not written.
+///
+/// # Errors
+///
+/// [`Error::AwaitingMarkNotCleared`] when the clearing commit failed; the
+/// store is poisoned then.
+pub fn status<M: Medium, T: Transport>(
+    store: &mut Keystore<M>,
+    client: &MeshClient<T>,
+    tag: &Tag,
+    master: Option<&Secret<SEED_LEN>>,
+    scan_to: Option<u32>,
+) -> core::result::Result<Status, Error> {
+    let compared = account_status(store, client, tag, master, scan_to);
+    if let Err(Divergence::TagUnresolved { .. }) = &compared {
+        if let Ok(access) = recon::access_for(store, tag, master) {
+            if let Some(address) = recon::awaiting_balance_candidate(store, tag, &access) {
+                return Ok(Status::Awaiting(address));
+            }
+        }
+    }
+    let shown = match &compared {
+        Ok(_) => true,
+        Err(d) => d.chain_showed_the_tag(),
+    };
+    let cleared = shown && !store.clear_awaiting(core::slice::from_ref(tag))?.is_empty();
+    Ok(Status::Compared { compared, cleared })
 }
 
 /// Which way `reconcile` moves the named account's key index.
@@ -93,9 +147,10 @@ pub enum Outcome {
     RolledBack { index: u32 },
     /// The named account reconciles cleanly; there was nothing to move.
     NothingToReconcile(AccountStatus),
-    /// The named account is stored before it is funded: awaiting balance, not
-    /// diverged, with no move to acknowledge. It becomes an ordinary account
-    /// when the chain first shows it.
+    /// The named account is awaiting balance, as `Wallet::open` would
+    /// partition it: `add` stored it as new, it is still marked and at key
+    /// position 0, and the chain answered *account not found*. It is not
+    /// diverged, so there is no move to acknowledge.
     Awaiting,
     /// The named account is diverged and no advance was made. `target` is the
     /// index the live report names when it names one; `None` when advancing
@@ -115,10 +170,15 @@ pub enum Outcome {
 /// decision, in tag order, and the decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reviewed {
-    /// The report of every account that did not reconcile, in tag order.
+    /// The report of every account that did not reconcile, in tag order. An
+    /// account awaiting balance is not diverged and has none.
     pub reports: Vec<Divergence>,
     /// The number of accounts in the store.
     pub accounts: usize,
+    /// The accounts whose awaiting-balance mark this review cleared, in tag
+    /// order, because the chain showed them. The clearing commit is made
+    /// before the decision's own write, if it makes one.
+    pub cleared: Vec<Tag>,
     /// The decision.
     pub outcome: Outcome,
 }
@@ -299,21 +359,28 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
     let mut reviewed = Reviewed {
         reports: Vec::new(),
         accounts,
+        cleared: Vec::new(),
         outcome: Outcome::NotHeld,
     };
     if !tags.contains(tag) {
         return Ok(reviewed);
     }
     let scope = scope_to(Some(to));
+    // The accounts `add` stored as new and no command has seen the chain
+    // show since; an unreadable mark names none (`Wallet::open` reads it the
+    // same way).
+    let marked = store.awaiting_marks().unwrap_or_default();
+    let mut shown: Vec<Tag> = Vec::new();
 
     // Reconcile the whole store: the named account under the raised ceiling,
     // every other under the default scope.
     let mut named: Option<core::result::Result<AccountStatus, Divergence>> = None;
+    let mut named_awaiting = false;
     let of = u32::try_from(accounts).unwrap_or(u32::MAX);
     // The ceiling needs a store read, so it is computed only when progress
     // is reported.
     let watching = progress.is_some();
-    let at = |n: usize, t: &Tag, walked: &ScanScope| Progress {
+    let at = |store: &Keystore<M>, n: usize, t: &Tag, walked: &ScanScope| Progress {
         account: u32::try_from(n).unwrap_or(u32::MAX),
         accounts: of,
         position: 0,
@@ -328,7 +395,7 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
         }
         let this = t == tag;
         let walked = if this { &scope } else { &ScanScope::DIAGNOSTIC };
-        let here = at(n, t, walked);
+        let here = at(store, n, t, walked);
         if let Some(report) = progress.as_deref_mut() {
             report(here);
         }
@@ -338,15 +405,43 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
                 recon::reconcile_account_with(store, client, t, &access, walked, cancel)
             }),
         };
-        if let Err(d) = &result {
-            if d.stopped_by_cancel() {
-                cancelled()?;
+        // An unresolved tag is a divergence, except for an account awaiting
+        // balance, which the wallet's constructor would partition as such by
+        // the same predicate: it is not diverged and has no report.
+        let awaiting = matches!(&result, Err(Divergence::TagUnresolved { .. }))
+            && match recon::access_for(store, t, master) {
+                Ok(access) => recon::awaiting_balance_candidate(store, t, &access).is_some(),
+                Err(_) => false,
+            };
+        match &result {
+            Ok(_) => {
+                if marked.contains(t) {
+                    shown.push(*t);
+                }
             }
-            reviewed.reports.push(d.clone());
+            Err(d) => {
+                if d.stopped_by_cancel() {
+                    cancelled()?;
+                }
+                if marked.contains(t) && d.chain_showed_the_tag() {
+                    shown.push(*t);
+                }
+                if !awaiting {
+                    reviewed.reports.push(d.clone());
+                }
+            }
         }
         if this {
             named = Some(result);
+            named_awaiting = awaiting;
         }
+    }
+    // A marked account the chain has shown is an ordinary account from here
+    // on: its mark is cleared in one commit before anything else is decided
+    // or written, so the decision below sees what the store will hold. A
+    // failed commit poisons the store and is returned.
+    if !shown.is_empty() {
+        reviewed.cleared = store.clear_awaiting(&shown)?;
     }
     let divergence = match named {
         Some(Ok(status)) => {
@@ -363,28 +458,11 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
         Direction::Rollback => Outcome::NoRollback { target },
     };
 
-    // An unresolved tag is a divergence for an account with history, but an
-    // answer for one stored before it is funded: key position 0, no
-    // reservation, and the chain's explicit *not found* is the awaiting
-    // partition, inferred by the same predicate the wallet's constructor
-    // uses. There is no move to acknowledge -- the account is not diverged --
-    // so the named refusal replaces the report, which would read as a fault.
-    if matches!(divergence, Divergence::TagUnresolved { .. }) {
-        let awaiting = match recon::access_for(store, tag, master) {
-            Ok(access) => recon::awaiting_balance_candidate(store, tag, &access),
-            // Unreachable in practice: the same call succeeded for every
-            // account above.
-            Err(d) => {
-                reviewed.reports.push(d);
-                reviewed.outcome = refused(None);
-                return Ok(reviewed);
-            }
-        };
-        if awaiting.is_some() {
-            reviewed.reports.retain(|r| r.tag() != *tag);
-            reviewed.outcome = Outcome::Awaiting;
-            return Ok(reviewed);
-        }
+    // The named account awaiting balance has no divergence to acknowledge in
+    // either direction, so the named refusal is the decision.
+    if named_awaiting {
+        reviewed.outcome = Outcome::Awaiting;
+        return Ok(reviewed);
     }
 
     let Some(ack) = Acknowledged::of(&divergence, direction) else {
@@ -407,7 +485,7 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
     if cancel.stop() {
         cancelled()?;
     }
-    let here = at(tags.iter().position(|t| t == tag).unwrap_or(0), tag, &scope);
+    let here = at(store, tags.iter().position(|t| t == tag).unwrap_or(0), tag, &scope);
     if let Some(report) = progress.as_deref_mut() {
         report(here);
     }

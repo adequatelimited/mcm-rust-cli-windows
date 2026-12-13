@@ -10,13 +10,17 @@
 //!
 //! The account is built at the index found on the chain and committed once,
 //! so a failure never leaves it on disk at index zero (I5). An account the
-//! store already holds is reported and not touched; advancing a held
-//! account is `reconcile`'s job (I4).
+//! store already holds is reported and not moved; advancing a held account
+//! is `reconcile`'s job (I4). If `add` stored the held account as new, the
+//! chain has now shown it, so its awaiting-balance mark is cleared before
+//! the command returns, as on every path that asks the chain. Restore and
+//! import never mark an account they add.
 //!
 //! No CLI command holds a `Wallet` and a mutable `Keystore` at once. The
 //! commands that hold a mutable store (`create`, `restore`, `reconcile`)
-//! never reach a signer; this one writes only through `add`, and
-//! `invariants.rs::the_cli_cannot_reach_around_the_wallet` checks this.
+//! never reach a signer; this one writes only through `add` and
+//! `clear_awaiting`, and `invariants.rs::the_cli_cannot_reach_around_the_wallet`
+//! checks this.
 
 use crate::account::{Account, WotsIndex};
 use crate::keystore::{Keystore, Medium};
@@ -107,8 +111,9 @@ pub fn import_extension_account<M: Medium, T: Transport>(
     };
     let cannot_store = |cause| RestoreFailure::CannotStore { tag: *tag, cause };
     if let Some(view) = store.view(tag).map_err(cannot_store)? {
+        let cleared = cleared_on_sight(store, tag)?;
         return Ok(ExtensionImported {
-            restored: Restored { found, held_at: Some(view.wots_index) },
+            restored: Restored { found, held_at: Some(view.wots_index), cleared },
             account_index: index,
             recorded: position,
         });
@@ -119,7 +124,7 @@ pub fn import_extension_account<M: Medium, T: Transport>(
     }
     store.add(account).map_err(cannot_store)?;
     Ok(ExtensionImported {
-        restored: Restored { found, held_at: None },
+        restored: Restored { found, held_at: None, cleared: false },
         account_index: index,
         recorded: position,
     })
@@ -155,9 +160,11 @@ pub fn import_sdk_account<M: Medium, T: Transport>(
         cause,
     };
     if let Some(view) = store.view(&found.tag).map_err(cannot_store)? {
+        let cleared = cleared_on_sight(store, &found.tag)?;
         return Ok(Restored {
             found,
             held_at: Some(view.wots_index),
+            cleared,
         });
     }
     let mut account = Account::import_sdk(account_seed);
@@ -165,7 +172,7 @@ pub fn import_sdk_account<M: Medium, T: Transport>(
         account.advance_to(found.index).map_err(cannot_store)?;
     }
     store.add(account).map_err(cannot_store)?;
-    Ok(Restored { found, held_at: None })
+    Ok(Restored { found, held_at: None, cleared: false })
 }
 
 /// What a restore did, for rendering.
@@ -173,9 +180,33 @@ pub struct Restored {
     /// The account as found on the chain.
     pub found: RestoredAccount,
     /// `Some(stored)` when the store already held the tag, at `stored`: the
-    /// scan still ran and its index is still reported, but nothing was
-    /// written. `None` when the account was added at `found.index`.
+    /// scan still ran and its index is still reported, and the account was
+    /// neither added nor moved. `None` when the account was added at
+    /// `found.index`.
     pub held_at: Option<WotsIndex>,
+    /// Whether the held account was awaiting balance — `add` stored it as
+    /// new — so that the chain's answer here cleared its mark, the one write
+    /// a held account gets. Always `false` for an account added.
+    pub cleared: bool,
+}
+
+/// Clear the awaiting-balance mark of a held account the chain has just
+/// shown, in one commit, as every path that asks the chain does: `true`
+/// when the account was marked. An unmarked account is not written.
+///
+/// # Errors
+///
+/// [`RestoreFailure::CannotStore`] carrying
+/// [`Error::AwaitingMarkNotCleared`] when the commit failed; the store is
+/// poisoned then.
+fn cleared_on_sight<M: Medium>(
+    store: &mut Keystore<M>,
+    tag: &crate::addr::Tag,
+) -> core::result::Result<bool, RestoreFailure> {
+    store
+        .clear_awaiting(core::slice::from_ref(tag))
+        .map(|cleared| !cleared.is_empty())
+        .map_err(|cause| RestoreFailure::CannotStore { tag: *tag, cause })
 }
 
 /// Derives account `account_index`, asks the chain where its tag is, and
@@ -290,9 +321,11 @@ fn restore_asking<M: Medium, T: Transport, E: From<RestoreFailure>>(
     };
 
     if let Some(view) = store.view(&found.tag).map_err(cannot_store)? {
+        let cleared = cleared_on_sight(store, &found.tag)?;
         return Ok(Restored {
             found,
             held_at: Some(view.wots_index),
+            cleared,
         });
     }
 
@@ -307,5 +340,5 @@ fn restore_asking<M: Medium, T: Transport, E: From<RestoreFailure>>(
         cancelled()?;
     }
     store.add(account).map_err(cannot_store)?;
-    Ok(Restored { found, held_at: None })
+    Ok(Restored { found, held_at: None, cleared: false })
 }

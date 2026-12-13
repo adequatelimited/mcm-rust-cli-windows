@@ -256,11 +256,21 @@ pub enum Error {
     ReconciliationRefused {
         what: &'static str,
     },
-    /// An operation that would act on an account was asked of one stored
-    /// before it is funded: the chain has never explained it. Reading is
+    /// An operation that would act on an account was asked of one the wallet
+    /// holds as awaiting balance: `add` stored it as new on this install, and
+    /// the chain answered *account not found* for it at open. Reading is
     /// permitted — the address is how the account gets funded — but nothing
     /// acts until the chain shows the account.
     AwaitingBalance,
+    /// `add` was asked to store an account as new and the awaiting-balance
+    /// mark has no room for its tag: the wallet metadata section would pass
+    /// its cap. `marked` is how many accounts the mark names already.
+    /// Nothing was written.
+    AwaitingMarkFull { marked: usize },
+    /// The chain has shown an account the store held as awaiting balance,
+    /// and the commit that clears its mark failed. The handle is poisoned,
+    /// as after every failed commit; `cause` is what failed.
+    AwaitingMarkNotCleared { cause: Box<Error> },
     /// An `OperatorAcknowledgement` does not name the tag and index the store
     /// is currently diverged by.
     AcknowledgementDoesNotMatch,
@@ -763,6 +773,25 @@ impl fmt::Display for Error {
                  Sending funds to the account's displayed address is the whole of the activation: \
                  the next reconciliation that shows the account makes it an ordinary one, and \
                  nothing needs to be flipped",
+            ),
+            Error::AwaitingMarkFull { marked } => write!(
+                f,
+                "this store has no room to mark another account as awaiting balance: the wallet \
+                 metadata, which holds the marks of {marked} account(s) stored as new and not yet \
+                 shown by the chain beside anything else kept there, would pass its {}-byte cap. \
+                 Nothing was written. A mark is cleared the first time the chain shows its account, \
+                 so funding one of those accounts makes room; an account that has been used or \
+                 funded is added with `restore --account N` instead, which stores no mark",
+                crate::keystore::format::MAX_META_SECTION
+            ),
+            Error::AwaitingMarkNotCleared { cause } => write!(
+                f,
+                "the chain has shown an account this store held as awaiting balance, and the \
+                 commit that clears its mark failed ({cause}). The store handle is poisoned, as \
+                 after every failed commit, so nothing more is done with it here: memory and disk \
+                 may disagree, and the write is not retried. Run the command again. The store \
+                 holds the mark or does not, whole either way, and the next command that sees \
+                 the account on the chain clears it"
             ),
             Error::AcknowledgementDoesNotMatch => f.write_str(
                 "this acknowledgement does not name the divergence this store is in now. An \

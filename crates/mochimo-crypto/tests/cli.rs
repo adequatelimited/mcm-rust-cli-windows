@@ -1515,11 +1515,8 @@ fn the_startup_refusal_names_the_next_step_only_where_one_exists() {
     let r2 = run_on("cli-next-far", Chain::new(&[(TAG, ChainState::At(addr_at(30), 9))]), &Command::Balance);
     assert_eq!(r2.code, Code::StartupRefused);
     assert_says(&r2, &format!("reconcile 0x{} --advance-to 30", hexs(&TAG)), "refusal, far ahead");
-    // An unfunded account at position 0 is awaiting balance, which opens and
-    // lists calmly rather than refusing.
     let r3 = run_on("cli-next-absent", Chain::new(&[(TAG, ChainState::Absent)]), &Command::Balance);
-    assert_eq!(r3.code, Code::Ok, "an awaiting account refused startup:\n{}", r3.text);
-    assert_says(&r3, "awaiting balance", "the awaiting listing");
+    assert_eq!(r3.code, Code::StartupRefused);
     assert!(!r3.text.contains("In this program"), "a next step was printed for an arm that has none:\n{}", r3.text);
 }
 
@@ -1531,6 +1528,34 @@ fn the_startup_refusal_names_the_next_step_only_where_one_exists() {
 /// it and an operator funds it.
 fn tag_destination() -> String {
     mochimo_crypto::addr::tag_to_base58(&TAG).unwrap_or_else(|e| panic!("{e}"))
+}
+
+/// The awaiting-balance mark's reserved metadata name, as the specification
+/// fixes it.
+const AWAITING_MARK: &str = "mochimo-crypto.awaiting";
+
+/// [`store`], with account 0 stored through `add`'s path, so it is marked as
+/// new: the one shape the wallet may hold as awaiting balance.
+fn marked_store(name: &str) -> (ScratchDir, Keystore) {
+    let dir = ScratchDir::new(name);
+    let mut ks = Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}"));
+    let _durable = ks.adopt_master(&master()).unwrap_or_else(|e| panic!("{e}"));
+    let _added = mochimo_crypto::cli::add::add_account(&mut ks, 0, &master()).unwrap_or_else(|e| panic!("{e}"));
+    (dir, ks)
+}
+
+/// The tags the awaiting-balance mark names in the store on disk, and the
+/// store's format version.
+fn marked_on_disk(dir: &ScratchDir) -> (Vec<[u8; ADDR_TAG_LEN]>, u16) {
+    let ks = reopen("marked on disk", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let marks = match ks.wallet_meta_value(AWAITING_MARK).unwrap_or_else(|e| panic!("{e}")) {
+        None => Vec::new(),
+        Some(v) => v
+            .chunks(ADDR_TAG_LEN)
+            .map(|c| <[u8; ADDR_TAG_LEN]>::try_from(c).unwrap_or_else(|e| panic!("{e}")))
+            .collect(),
+    };
+    (marks, ks.format_version())
 }
 
 /// `add` with no index stores the highest stored index plus one, prints the
@@ -1602,21 +1627,20 @@ fn add_takes_an_explicit_index_and_refuses_one_already_stored() {
     assert_says(&r3, "no master seed", "the no-master refusal");
 }
 
-/// An awaiting account is refused for every acting command with the calm
-/// named refusal, while `balance` counts it as zero and promotion is a
-/// non-event.
+/// An account `add` stored is refused for every acting command with the
+/// named refusal while it awaits balance, and `balance` lists it. The first
+/// open that sees it on the chain clears its mark and nothing else; from
+/// then on an answer of *account not found* for it is the divergence, with
+/// its report.
 #[test]
 fn acting_commands_refuse_an_awaiting_account_and_balance_lists_it() {
     let m = master();
     let tag1 = mochimo_crypto::derive::derive_account_tag(&m, 1);
 
-    // 1. balance lists the awaiting account as zero, calmly.
+    // 1. balance lists both accounts `add` stored as awaiting.
     let dir = {
-        let dir = ScratchDir::new("cli-awaiting-balance");
-        let mut ks = Keystore::create(dir.path(), &keystore_harness::init()).unwrap_or_else(|e| panic!("{e}"));
-        let _ = ks.adopt_master(&m).unwrap_or_else(|e| panic!("{e}"));
-        ks.add(Account::derive(&m, 0)).unwrap_or_else(|e| panic!("{e}"));
-        ks.add(Account::derive(&m, 1)).unwrap_or_else(|e| panic!("{e}"));
+        let (dir, mut ks) = marked_store("cli-awaiting-balance");
+        let _added = mochimo_crypto::cli::add::add_account(&mut ks, 1, &m).unwrap_or_else(|e| panic!("{e}"));
         drop(ks);
         let ks = reopen("cli awaiting balance", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
         let absent = Chain::new(&[(TAG, ChainState::Absent), (tag1, ChainState::Absent)]);
@@ -1650,16 +1674,16 @@ fn acting_commands_refuse_an_awaiting_account_and_balance_lists_it() {
         })),
     ] {
         let (_d, mut ks) = store(name);
-        ks.add(Account::derive(&m, 1)).unwrap_or_else(|e| panic!("{e}"));
+        let _added = mochimo_crypto::cli::add::add_account(&mut ks, 1, &m).unwrap_or_else(|e| panic!("{e}"));
         let absent = Chain::new(&[(TAG, ChainState::Absent), (tag1, ChainState::Absent)]);
         let r = cli::run(ks, MeshClient::new(absent), &cmd);
         assert_eq!(r.code, Code::Refused, "{name} on an awaiting account did not refuse:\n{}", r.text);
         assert_says(&r, "this account is awaiting balance", "the {name} refusal");
     }
 
-    // 3. Promotion is a non-event: funding the account makes it ordinary on
-    //    the next open, and the store's bytes are untouched by that.
-    let before = dir.snapshot_bytes();
+    // 3. Funding the account makes it ordinary on the next open, which
+    //    clears its mark and nothing else; the unfunded sibling stays
+    //    marked and awaiting.
     let paid = mochimo_crypto::addr::from_implicit(&tag1);
     let ks = reopen("cli awaiting fund", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
     let r = cli::run(
@@ -1675,7 +1699,20 @@ fn acting_commands_refuse_an_awaiting_account_and_balance_lists_it() {
         "the funded account is still listed as awaiting:\n{}",
         r.text
     );
-    assert_eq!(before, dir.snapshot_bytes(), "the promotion wrote to the store");
+    assert_eq!(marked_on_disk(&dir), (vec![TAG], 5), "balance did not clear the funded account's mark, or cleared the other");
+
+    // 4. The funded account now reads "account not found": it is diverged,
+    //    with the three readings, and not awaiting.
+    let ks = reopen("cli awaiting emptied", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(
+        ks,
+        MeshClient::new(Chain::new(&[(TAG, ChainState::Absent), (tag1, ChainState::Absent)])),
+        &Command::Balance,
+    );
+    assert_eq!(r.code, Code::Ok, "the store with an awaiting sibling did not open:\n{}", r.text);
+    assert_says(&r, "THIS STORE IS NOT WHOLE", "the shown account's divergence");
+    assert_says(&r, &format!("account {}: the node did not resolve this tag", hexs(&tag1)), "the shown account's report");
+    assert_eq!(r.text.matches("awaiting balance").count(), 1, "the shown account was listed as awaiting:\n{}", r.text);
 }
 
 /// The recovery commands refuse an awaiting account with the calm named
@@ -1696,7 +1733,7 @@ fn recovery_commands_refuse_an_awaiting_account_by_name() {
         ),
     ] {
         let (_d, mut ks) = store(name);
-        ks.add(Account::derive(&m, 1)).unwrap_or_else(|e| panic!("{e}"));
+        let _added = mochimo_crypto::cli::add::add_account(&mut ks, 1, &m).unwrap_or_else(|e| panic!("{e}"));
         let absent = Chain::new(&[(TAG, ChainState::Absent), (tag1, ChainState::Absent)]);
         let r = cli::run(ks, MeshClient::new(absent), &cmd);
         assert_eq!(r.code, Code::Refused, "{name} did not refuse:\n{}", r.text);
@@ -1722,6 +1759,221 @@ fn add_asks_no_node() {
     let r = cli::run(ks, MeshClient::new(chain), &Command::Add { account: None });
     assert_eq!(r.code, Code::Ok, "{}", r.text);
     assert_eq!(calls.get(), 0, "add dialed the node {} time(s)", calls.get());
+}
+
+/// The defect the awaiting partition must not have, end to end: an account
+/// stored at key position 0 by anything but `add` -- here as `create` and
+/// `restore` store it -- reads in sync against an honest node and, against a
+/// node that answers *account not found* for the same funded tag, is refused
+/// exactly as before `add` existed: exit 2 with the three readings,
+/// `status` with the DIVERGED page, and two such accounts refused together.
+/// Nothing calls it awaiting and nothing writes to the store.
+#[test]
+fn a_funded_account_never_marked_is_refused_on_account_not_found_with_every_reading() {
+    let m = master();
+    let (dir, ks) = store("cli-unmarked-funded");
+    let before = dir.snapshot_bytes();
+    let open = |label: &str| reopen(label, dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+
+    // 1. An honest node: funded and in sync.
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 5_000_000))])), &Command::Balance);
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "5000000 nanoMCM spendable  index 0  in sync", "the funded account");
+
+    // 2. The same store, a node that answers code 4: the startup refusal.
+    let r = cli::run(open("unmarked balance"), MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])), &Command::Balance);
+    assert_eq!(r.code, Code::StartupRefused, "an unmarked account answered not found did not refuse startup:\n{}", r.text);
+    for needle in [
+        "WALLET WILL NOT START: 1 of 1 account(s)",
+        "the node did not resolve this tag",
+        "ZERO balance",
+        "the lookup itself failed",
+        "ask again in a minute",
+        "check both",
+        "Nothing is decided by one answer",
+    ] {
+        assert_says(&r, needle, "the startup refusal's three readings");
+    }
+    assert!(!r.text.contains("awaiting"), "an unmarked account was called awaiting:\n{}", r.text);
+
+    // 3. `status`: the DIVERGED page with the same report, exit 0.
+    let r = cli::run(open("unmarked status"), MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])), &Command::Status { tag: TAG, scan_to: None });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "state    DIVERGED", "status on an unmarked account answered not found");
+    assert_says(&r, "ask again in a minute", "status's report");
+    assert_says(&r, "Nothing was changed.", "status's page");
+    assert!(!r.text.contains("awaiting"), "status called an unmarked account awaiting:\n{}", r.text);
+
+    // 4. An unreachable node: the startup refusal, as ever.
+    let r = cli::run(open("unmarked offline"), MeshClient::new(Chain::new(&[(TAG, ChainState::Unreachable)])), &Command::Balance);
+    assert_eq!(r.code, Code::StartupRefused, "{}", r.text);
+    assert_eq!(dir.snapshot_bytes(), before, "a command over an unmarked store wrote to it");
+
+    // 5. Two unmarked accounts, one past position 0, both answered not
+    //    found: both reported, exit 2.
+    let mut ks = open("unmarked second");
+    ks.add(Account::derive(&m, 1)).unwrap_or_else(|e| panic!("{e}"));
+    let _receipt = ks
+        .persist_advance_to(&TAG, mochimo_crypto::account::WotsIndex::ZERO.advanced().and_then(|p| p.advanced()).unwrap_or_else(|e| panic!("{e}")))
+        .unwrap_or_else(|e| panic!("{e}"));
+    drop(ks);
+    let tag1 = mochimo_crypto::derive::derive_account_tag(&m, 1);
+    let both = Chain::new(&[(TAG, ChainState::Absent), (tag1, ChainState::Absent)]);
+    let r = cli::run(open("unmarked both"), MeshClient::new(both), &Command::Balance);
+    assert_eq!(r.code, Code::StartupRefused, "{}", r.text);
+    assert_says(&r, "WALLET WILL NOT START: 2 of 2 account(s)", "both accounts refused");
+    assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "an unmarked store gained a mark or left version 4");
+}
+
+/// `create` marks nothing, generated or `--from-phrase`: the store it makes
+/// is format version 4 with no wallet metadata, and its account 0 answered
+/// *account not found* is refused with the three readings, exit 2.
+#[test]
+fn create_marks_nothing_and_its_account_zero_is_refused_on_account_not_found() {
+    let created_tag = mochimo_crypto::derive::derive_account_tag(
+        &mochimo_crypto::mnemonic::master_seed_from_phrase(&test_phrase(), "").unwrap_or_else(|e| panic!("{e}")),
+        0,
+    );
+    for from_phrase in [false, true] {
+        let dir = ScratchDir::new("cli-create-unmarked");
+        let shown: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+        let answers = match from_phrase {
+            false => password_then(vec![expected_confirmation()]),
+            true => password_then(vec![test_phrase()]),
+        };
+        let r = create_cmd::orchestrate(
+            dir.path(),
+            from_phrase,
+            || Ok(zeroize::Zeroizing::new(test_create_entropy())),
+            || Ok(Recorder::new(Rc::clone(&shown), answers)),
+        );
+        assert_eq!(r.code, Code::Ok, "create (from phrase: {from_phrase}) refused:\n{}", r.text);
+        let image = dir.snapshot_bytes();
+        assert_eq!(u16::from_le_bytes([image[8], image[9]]), 4, "create (from phrase: {from_phrase}) did not write version 4");
+        assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "create (from phrase: {from_phrase}) marked its account");
+        let ks = reopen("created", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+        let r = cli::run(ks, MeshClient::new(Chain::new(&[(created_tag, ChainState::Absent)])), &Command::Balance);
+        assert_eq!(r.code, Code::StartupRefused, "a created account 0 answered not found did not refuse:\n{}", r.text);
+        assert_says(&r, "the node did not resolve this tag", "the created store's refusal");
+        assert_says(&r, "ask again in a minute", "the created store's refusal");
+        assert!(!r.text.contains("awaiting"), "a created account was called awaiting:\n{}", r.text);
+        assert_eq!(dir.snapshot_bytes(), image, "the refused open wrote to the created store");
+    }
+}
+
+/// `add` on a version-4 store says, with the numbers from the format, that
+/// the store is now version 5 and that a build reading version 4 and not 5
+/// will not open it until the chain has shown the account and its mark is
+/// cleared. The next `add` crosses nothing and says nothing of it.
+#[test]
+fn add_on_a_version_4_store_says_it_is_version_5_until_the_mark_is_cleared() {
+    let (dir, ks) = store("cli-add-version");
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[])), &Command::Add { account: None });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "This store is now format version 5; it was version 4 until this command.", "the crossing");
+    assert_says(&r, "one that reads version 4 and not 5, will not open it until", "who is left behind, and until when");
+    assert_says(&r, "cleared its mark", "what ends it");
+    let tag1 = mochimo_crypto::derive::derive_account_tag(&master(), 1);
+    assert_eq!(marked_on_disk(&dir), (vec![tag1], 5), "the added account is not marked");
+    let ks = reopen("cli add version again", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[])), &Command::Add { account: None });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert!(!r.text.contains("format version"), "a second add reported a crossing it did not make:\n{}", r.text);
+    let tag2 = mochimo_crypto::derive::derive_account_tag(&master(), 2);
+    let mut both = vec![tag1, tag2];
+    both.sort_unstable();
+    assert_eq!(marked_on_disk(&dir), (both, 5));
+}
+
+/// `status` on an account `add` stored: awaiting while the chain answers not
+/// found, with the mark kept. The first answer that shows the account clears
+/// the mark before the page is made, and the page says so; the store holds
+/// no metadata again and is version 4. The next answer of not found is the
+/// DIVERGED page, as for any account, and a later sighting has nothing to
+/// clear.
+#[test]
+fn status_clears_the_mark_the_first_time_the_chain_shows_the_account() {
+    let (dir, ks) = marked_store("cli-status-clears");
+    let status = Command::Status { tag: TAG, scan_to: None };
+    let open = |label: &str| reopen(label, dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])), &status);
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "AWAITING BALANCE", "the awaiting page");
+    assert_eq!(marked_on_disk(&dir), (vec![TAG], 5), "an answer of not found cleared the mark");
+
+    let r = cli::run(open("status shown"), MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 9))])), &status);
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "in sync", "the shown account");
+    assert_says(&r, "its awaiting-balance mark was cleared", "the page names the write");
+    assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "status did not clear the mark before it returned");
+
+    let r = cli::run(open("status absent again"), MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])), &status);
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "state    DIVERGED", "a shown account answered not found");
+    assert_says(&r, "ask again in a minute", "the three readings");
+    assert!(!r.text.contains("AWAITING"), "a shown account was called awaiting:\n{}", r.text);
+
+    let r = cli::run(open("status shown again"), MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 9))])), &status);
+    assert!(!r.text.contains("mark was cleared"), "a second sighting reported a write it did not make:\n{}", r.text);
+}
+
+/// `reconcile` reconciles the whole store, so it clears the mark of every
+/// marked account the chain shows, in one commit before its decision, and
+/// says so; an account still awaiting is not reported as diverged.
+#[test]
+fn reconcile_clears_the_mark_of_every_account_the_chain_shows() {
+    let m = master();
+    let tag1 = mochimo_crypto::derive::derive_account_tag(&m, 1);
+    let (dir, mut ks) = marked_store("cli-reconcile-clears");
+    let _added = mochimo_crypto::cli::add::add_account(&mut ks, 1, &m).unwrap_or_else(|e| panic!("{e}"));
+    // TAG was used on another install: the chain holds it two keys on.
+    let chain = || MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(2), 5)), (tag1, ChainState::Absent)]));
+    let r = cli::run(ks, chain(), &Command::Reconcile { tag: TAG, advance_to: 2 });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "One write was made before this decision", "the clearing");
+    assert_says(&r, "advanced account", "the decision");
+    assert!(!r.text.contains(&format!("account {}: the node did not resolve", hexs(&tag1))), "the awaiting account was reported as diverged:\n{}", r.text);
+    assert_eq!(marked_on_disk(&dir), (vec![tag1], 5), "reconcile did not clear the shown account's mark, or cleared the other");
+    assert_eq!(stored_index(&dir), 2);
+
+    let ks = reopen("cli reconcile awaiting", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, chain(), &Command::Reconcile { tag: tag1, advance_to: 0 });
+    assert_eq!(r.code, Code::Refused, "{}", r.text);
+    assert_says(&r, "this account is awaiting balance", "the named refusal");
+    assert!(!r.text.contains("One write was made"), "a review that cleared nothing reported a write:\n{}", r.text);
+}
+
+/// `discover` and `restore` ask the chain about held accounts too: an
+/// account `add` stored that the node resolves has its mark cleared before
+/// the command returns, and each page says so instead of "nothing was
+/// written".
+#[test]
+fn discover_and_restore_clear_the_mark_of_a_held_account_the_node_resolves() {
+    let m = master();
+    let tag1 = mochimo_crypto::derive::derive_account_tag(&m, 1);
+    let (dir, mut ks) = marked_store("cli-discover-clears");
+    let _added = mochimo_crypto::cli::add::add_account(&mut ks, 1, &m).unwrap_or_else(|e| panic!("{e}"));
+    let chain = || MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 9)), (tag1, ChainState::Absent)]));
+    let r = cli::run(ks, chain(), &Command::Discover { to: 2 });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "One write was made: the node resolved account(s)", "discover names the clearing");
+    assert!(!r.text.contains("the store is unchanged"), "discover said nothing was written:\n{}", r.text);
+    assert_eq!(marked_on_disk(&dir), (vec![tag1], 5), "discover did not clear the resolved account's mark");
+    let ks = reopen("cli discover again", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, chain(), &Command::Discover { to: 2 });
+    assert_says(&r, "the store is unchanged", "a sweep that cleared nothing");
+
+    // restore of the held account 1, now funded.
+    let paid = mochimo_crypto::addr::from_implicit(&tag1);
+    let ks = reopen("cli restore held", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(
+        ks,
+        MeshClient::new(Chain::new(&[(TAG, ChainState::At(addr_at(0), 9)), (tag1, ChainState::At(paid, 3))])),
+        &Command::Restore { account: 1, scan_to: None },
+    );
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "nothing was added or moved, and the chain has shown this account", "restore names the clearing");
+    assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "restore did not clear the held account's mark");
 }
 
 // ---------------------------------------------------------------------------
@@ -7139,18 +7391,10 @@ fn every_command_that_opens_the_wallet_renders_the_diverged_report() {
     assert_says(&r, "did not resolve this tag", "balance lists the diverged account");
 }
 
-/// A store where no account reconciles and none is awaiting refuses outright
-/// (`StartupRefusal`). The account sits past position 0 on purpose: at
-/// position 0 the same chain answer is an awaiting account, which opens
-/// (`a_store_of_only_awaiting_accounts_opens`).
+/// A store where no account reconciles refuses outright (`StartupRefusal`).
 #[test]
 fn a_store_where_no_account_reconciles_still_refuses_outright() {
-    let (dir, ks) = store("cli-partition-none");
-    let mut ks = ks;
-    let _ = ks.persist_advance_to(&TAG, mochimo_crypto::account::WotsIndex::ZERO.advanced().unwrap_or_else(|e| panic!("{e}")))
-        .unwrap_or_else(|e| panic!("{e}"));
-    drop(ks);
-    let ks = reopen("cli-partition-none", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let (_dir, ks) = store("cli-partition-none");
     let r = cli::run(
         ks,
         MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])),
@@ -7164,7 +7408,7 @@ fn a_store_where_no_account_reconciles_still_refuses_outright() {
 /// never blocked by a reconciliation refusal.
 #[test]
 fn a_store_of_only_awaiting_accounts_opens() {
-    let (_dir, ks) = store("cli-partition-awaiting");
+    let (_dir, ks) = marked_store("cli-partition-awaiting");
     let r = cli::run(
         ks,
         MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])),

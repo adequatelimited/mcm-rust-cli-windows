@@ -259,15 +259,23 @@ pub enum Outcome {
     },
 
     // ---- the store, written ---------------------------------------------
-    /// `add` stored an account before it is funded.
-    Added(super::add::Added),
+    /// `add` stored an account as new, before it is funded, with its
+    /// awaiting-balance mark. `upgraded` is the version the mark raised the
+    /// store to, when it was the store's first wallet metadata.
+    Added {
+        added: super::add::Added,
+        upgraded: Upgraded,
+    },
     /// `restore` found the index on the chain.
     Restored {
         account: u32,
         found: RestoredAccount,
-        /// `Some(stored)` when the store already held the tag at `stored` and
-        /// nothing was written.
+        /// `Some(stored)` when the store already held the tag at `stored`:
+        /// the account was neither added nor moved.
         held_at: Option<WotsIndex>,
+        /// Whether the held account's awaiting-balance mark was cleared,
+        /// because the chain showed it.
+        cleared: bool,
         upgraded: Upgraded,
     },
     /// `settle` asked the chain what became of a reservation.
@@ -308,16 +316,26 @@ pub enum Outcome {
 
     // ---- one account, and the whole store, reconciled now ---------------
     /// `status` compared one account against the chain and got an answer.
-    Status { tag: Tag, status: AccountStatus },
-    /// `status` on an account stored before it is funded: the chain's fresh
-    /// answer is still "account not found", and the record's shape makes it
-    /// awaiting balance. The page is the calm one; the position-0 address is
-    /// how the account gets funded.
+    /// `cleared` says the answer cleared the account's awaiting-balance mark.
+    Status {
+        tag: Tag,
+        status: AccountStatus,
+        cleared: bool,
+    },
+    /// `status` on an account awaiting balance: `add` stored it as new, it
+    /// is still marked and at key position 0, and the chain's fresh answer is
+    /// "account not found". The position-0 address is how the account gets
+    /// funded.
     StatusAwaiting { tag: Tag, address: Address },
     /// `status` found a divergence. This answers the question rather than
     /// refusing the command, so it exits 0 with the same report a refusal
-    /// prints.
-    StatusDiverged { tag: Tag, divergence: Box<Divergence> },
+    /// prints. `cleared` says the chain's answer cleared the account's
+    /// awaiting-balance mark.
+    StatusDiverged {
+        tag: Tag,
+        divergence: Box<Divergence>,
+        cleared: bool,
+    },
     /// `status` could not ask the question at all.
     StatusRefused { divergence: Box<Divergence> },
     /// `reconcile` reported the store and acted, or declined to. `to` is the
@@ -329,7 +347,9 @@ pub enum Outcome {
         upgraded: Upgraded,
     },
     /// `discover` asked the node about a range of derived indices.
-    Discovered { sweep: Sweep },
+    /// `cleared` names the held accounts, by index, whose awaiting-balance
+    /// mark was cleared because the node resolved them.
+    Discovered { sweep: Sweep, cleared: Vec<u32> },
     /// `discover` on a store with no master to derive from.
     DiscoverNeedsMaster,
     /// `discover` stopped part-way. No extent is reported for indices it never
@@ -470,6 +490,8 @@ pub enum Outcome {
         account: u32,
         found: RestoredAccount,
         held_at: Option<WotsIndex>,
+        /// Whether the held account's awaiting-balance mark was cleared.
+        cleared: bool,
     },
     /// `import` could not place the account.
     ImportRefused { account: u32, failure: RestoreFailure },
@@ -480,6 +502,8 @@ pub enum Outcome {
         recorded: WotsIndex,
         found: RestoredAccount,
         held_at: Option<WotsIndex>,
+        /// Whether the held account's awaiting-balance mark was cleared.
+        cleared: bool,
     },
     /// `import --extension-export` could not decrypt, verify or place it.
     ExtensionImportRefused { tag: Tag, failure: RestoreFailure },
