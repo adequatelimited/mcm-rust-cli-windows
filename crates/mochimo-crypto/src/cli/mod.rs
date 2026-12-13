@@ -10,11 +10,13 @@
 //! # Wallet gate
 //!
 //! No command holds a `Wallet` and a mutable `Keystore` at once. The commands
-//! that hold a mutable store ([`create`], [`restore`] and [`reconcile`]) never
-//! name a signer or a `Wallet`; every other command takes a `Wallet`, whose
-//! store is reachable only by shared reference. `status` and `reconcile` run
-//! before a `Wallet` exists because `Wallet::open` refuses a store with a
-//! divergence.
+//! that write a store without a wallet ([`create`], [`add`], [`restore`],
+//! [`reconcile`], and `status` and [`discover`], which write only to clear an
+//! awaiting-balance mark the chain has shown) never name a signer or a
+//! `Wallet`, and their writes live in those modules; every other command
+//! takes a `Wallet`, whose store is reachable only by shared reference.
+//! `status` and `reconcile` run before a `Wallet` exists because
+//! `Wallet::open` refuses a store with a divergence.
 //!
 //! Commands return a rendered [`Report`] rather than a signature-bearing
 //! type.
@@ -188,7 +190,9 @@ pub fn decide<M: Medium, T: Transport>(
     // Commands that run without a `Wallet`: they write the store (`restore`
     // and `add`), answer for accounts a store the wallet would refuse holds
     // (`address`), or act on divergences and unresolved tags (`status` and
-    // `reconcile`). `create` never reaches here.
+    // `reconcile`). `status`, `reconcile`, `discover` and `restore` also
+    // clear the awaiting-balance mark of an account the chain shows them,
+    // as `Wallet::open` does. `create` never reaches here.
     match command {
         Command::Restore { account, scan_to } => {
             return before_the_gate(cmd_restore(store, &client, master, *account, *scan_to))

@@ -1127,7 +1127,8 @@ impl fmt::Display for RestoreFailure {
                  index to restore -- fund it, then restore it; an account that has spent to zero \
                  cannot be located through this endpoint until it is paid again; if it should \
                  have funds, check the node URL and the seed. Do NOT put this account in a store \
-                 at index 0 on the strength of this answer: an account that has spent is not at 0, \
+                 at index 0 on the strength of this answer -- with `add --account N` or any other \
+                 way -- unless it was never used anywhere: an account that has spent is not at 0, \
                  and a restored wallet placed at a used index re-signs with keys the original \
                  already used.",
                 hex20(tag),

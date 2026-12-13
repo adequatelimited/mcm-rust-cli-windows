@@ -46,11 +46,11 @@ fn added_upgrade(upgraded: Upgraded) -> String {
     match upgraded {
         Some(Upgrade { from, to }) if to > from && from == crate::keystore::format::V4_VERSION => format!(
             "\n\nThis store is now format version {to}; it was version {from} until this command. It \
-             stays version {to} while an account added here waits for the chain to show it: an older \
-             build of this wallet, one that reads version {from} and not {to}, will not open it until \
-             the chain has shown every such account and this wallet has cleared its mark -- the first \
-             command that sees the account on the chain does -- and so long as nothing else is kept \
-             in the wallet metadata. Nothing was retyped and nothing needs to be."
+             stays version {to} while an account added here waits for the chain to show it, or while \
+             anything else is kept in the wallet metadata, and until then an older build of this \
+             wallet, one that reads version {from} and not {to}, will not open it. The first command \
+             that sees an added account on the chain clears that account's mark. Nothing was retyped \
+             and nothing needs to be."
         ),
         other => upgrade(other),
     }
@@ -59,8 +59,7 @@ fn added_upgrade(upgraded: Upgraded) -> String {
 /// What a page says when the command cleared the awaiting-balance mark of
 /// the account it is about, because the chain showed it.
 const MARK_CLEARED: &str = "the chain has shown this account, which `add` stored as new on this \
-     install, so its awaiting-balance mark was cleared -- the one write made for it here -- and it \
-     is an ordinary account from now on";
+     install, so its awaiting-balance mark was cleared, and it is an ordinary account from now on";
 
 /// What a restore or an import says about an account the store already held
 /// at the index the chain names: nothing added or moved, and the mark
@@ -100,7 +99,7 @@ fn balance(accounts: &[AccountLine], awaiting: &[AwaitingBalance]) -> Report {
     rows.extend(rest.map(Row::Awaiting));
     for row in &rows {
         match row {
-            Row::Awaiting(a) => match balance_row(&mut out, &a.tag, 0, 0, "awaiting balance") {
+            Row::Awaiting(a) => match balance_row(&mut out, &a.tag, None, 0, "awaiting balance") {
                 Ok(()) => {}
                 Err(report) => return report,
             },
@@ -108,7 +107,7 @@ fn balance(accounts: &[AccountLine], awaiting: &[AwaitingBalance]) -> Report {
                 match balance_row(
                     &mut out,
                     tag,
-                    status.balance(),
+                    Some(status.balance()),
                     status.index().get(),
                     &state_of(status),
                 ) {
@@ -128,11 +127,12 @@ fn balance(accounts: &[AccountLine], awaiting: &[AwaitingBalance]) -> Report {
     }
     if !awaiting.is_empty() {
         out.push_str(
-            "\nAWAITING BALANCE: an account stored before it is funded. It is listed here, its \
-             address is printed by `address`, and it counts as zero until the chain first shows \
-             it. No operation can act on it: sending funds to its destination is the whole of \
-             the activation, and the wallet makes it an ordinary account on the next \
-             reconciliation that shows it.\n",
+            "\nAWAITING BALANCE: stored as new on this install by `add`, and not yet shown by the \
+             chain -- the node answered \"account not found\", which is also its answer when a \
+             lookup fails or when it serves another chain. If this seed was used on another \
+             install, this wallet cannot tell. Its balance is not yet seen and is counted in no \
+             figure here, and no operation acts on it until the chain shows it; the first command \
+             that does makes it an ordinary account. `address` prints its destination.\n",
         );
     }
     out.push_str(
@@ -152,13 +152,13 @@ enum Row<'a> {
 
 /// One row of the balance listing, shared by reconciled and awaiting
 /// accounts: the destination, the spendable balance in nanoMCM, the key
-/// position and the state. The two kinds of row differ only in the state
-/// and in the figures an awaiting account always carries (zero, at
-/// position 0).
+/// position and the state. An awaiting account's balance is `None`: the
+/// chain has not shown it, so the row says so in the figure's column rather
+/// than print a number, and the account is counted in no figure.
 fn balance_row(
     out: &mut String,
     tag: &Tag,
-    balance: u64,
+    balance: Option<u64>,
     index: u32,
     state: &str,
 ) -> Result<(), Report> {
@@ -166,8 +166,13 @@ fn balance_row(
         Ok(d) => d,
         Err(e) => return Err(cannot_render(tag, &e)),
     };
+    let figure = match balance {
+        Some(b) => format!("{b:>20} nanoMCM spendable"),
+        // As wide as the figure above, so the columns stay aligned.
+        None => format!("{:>38}", "balance not yet seen"),
+    };
     out.push_str(&format!(
-        "{dest:<width$}  {balance:>20} nanoMCM spendable  index {index}  {state}\n",
+        "{dest:<width$}  {figure}  index {index}  {state}\n",
         width = crate::addr::TAG_BASE58_MAX_CHARS
     ));
     Ok(())
@@ -176,8 +181,9 @@ fn balance_row(
 fn accounts(held: &[super::address::Held]) -> Report {
     if held.is_empty() {
         return Report::ok(
-            "no accounts in this store. `create` makes one; `add --account N` stores one before \
-             it is funded; `restore --account N` adds one the chain already knows."
+            "no accounts in this store. `create` makes one; `restore --account N` adds one the \
+             chain already knows or that may have been used; `add --account N` stores one as new, \
+             only for an account never used anywhere."
                 .into(),
         );
     }
@@ -253,20 +259,24 @@ fn outcome(outcome: &Outcome) -> Report {
                 Err(e) => return cannot_render(&added.tag, &e),
             };
             Report::ok(format!(
-                "added account {}\n  destination  {dest}\n  address      {}\n  index        0\n\
-                 \nAWAITING BALANCE: the account is stored and is listed by `balance` from now on, \
-                 but the chain has never answered for it, so nothing can act on it yet. Fund it by \
-                 sending any amount to the DESTINATION on the first indented line above -- the form \
-                 every Mochimo wallet takes. The indented `address` is the 40-byte entry the ledger \
-                 will hold; it is not a destination.\n\nNo node was asked and nothing here needs one: \
+                "added account {account}\n  destination  {dest}\n  address      {}\n  index        0\n\
+                 \nAWAITING BALANCE: stored as new on this install, and marked so in the store. \
+                 `balance` lists it from now on, and every acting command refuses it with \"this \
+                 account is awaiting balance\" until the chain shows it. Fund it by sending any \
+                 amount to the DESTINATION on the first indented line above -- the form every \
+                 Mochimo wallet takes. The indented `address` is the 40-byte entry the ledger will \
+                 hold; it is not a destination.\n\nNo node was asked and nothing here needs one: \
                  `add` works offline and air-gapped, and so does `address`, which prints this \
-                 destination again. The first reconciliation that shows the account on the chain -- \
-                 `balance`, `status <destination>` -- makes it an ordinary account, and nothing needs \
-                 to be flipped. Until then every acting command refuses it with \"this account is \
-                 awaiting balance\".{}",
-                added.account,
+                 destination again. The first command that sees the account on the chain -- \
+                 `balance`, `status <destination>` -- clears the mark, and the account is an \
+                 ordinary one from then on.\n\n`add` is only for an account never used anywhere. \
+                 One that may have been used or funded -- from this seed on another install, or \
+                 from an older copy of this store -- goes into the store through `restore \
+                 --account {account}`, which asks the chain where its key stands; this store \
+                 cannot tell the two apart.{}",
                 hex_bytes(&added.address),
-                added_upgrade(*upgraded)
+                added_upgrade(*upgraded),
+                account = added.account
             ))
         }
 
@@ -340,8 +350,9 @@ fn outcome(outcome: &Outcome) -> Report {
         Outcome::NoAccountToAddress { tag } => Report::refused(format!(
             "no account for the tag {} in this store -- that is the tag you named, in hex so it \
              cannot be mistaken for somewhere to send funds.\n  `create` makes an account; \
-             `add --account N` stores one before it is funded; `restore --account N` adds one the \
-             chain already knows; `address` with no argument lists what is here.",
+             `restore --account N` adds one the chain already knows or that may have been used; \
+             `add --account N` stores one as new, only for an account never used anywhere; \
+             `address` with no argument lists what is here.",
             hex_bytes(tag)
         )),
 
@@ -464,15 +475,16 @@ fn outcome(outcome: &Outcome) -> Report {
         Outcome::StatusAwaiting { tag, address } => match destination(tag) {
             Err(e) => cannot_render(tag, &e),
             Ok(dest) => Report::ok(format!(
-                "{dest}\n  state    AWAITING BALANCE -- the account is stored and is listed by \
-                 `balance`, but the chain has never answered for it, so nothing can act on it \
-                 yet. This page asked the chain just now, and \"account not found\" is the \
-                 answer the wallet's own partition reads as awaiting.\n  address  {}\n\nFund it \
-                 by sending any amount to the DESTINATION on the first line -- the form every \
-                 Mochimo wallet takes. The indented `address` is the 40-byte entry the ledger \
-                 will hold; it is not a destination. The first reconciliation that shows the \
-                 account on the chain makes it an ordinary account, and nothing needs to be \
-                 flipped.",
+                "{dest}\n  balance  not yet seen\n  index    0\n  state    AWAITING BALANCE -- `add` \
+                 stored this account as new on this install, and the chain has not shown it \
+                 since: asked just now, the node answered \"account not found\". That answer also \
+                 arrives when a lookup fails or the node serves another chain, and if this seed \
+                 was used on another install, this wallet cannot tell. Nothing acts on the account \
+                 until the chain shows it.\n  address  {}\n\nThe first line is the DESTINATION to \
+                 fund -- the form every Mochimo wallet takes. The indented `address` is the 40-byte \
+                 entry the ledger will hold; it is not a destination. The first command that sees \
+                 the account on the chain clears its mark, and it is an ordinary account from \
+                 then on. Nothing was changed.",
                 hex_bytes(address)
             )),
         },
@@ -1685,12 +1697,14 @@ fn reconciled(
     match &reviewed.outcome {
         Reconcile::NotHeld => Report::refused(no_such_account(tag)),
         Reconcile::Awaiting => Report::refused(format!(
-            "{report}account 0x{}: this account is awaiting balance. It was stored before it was \
-             funded, and the chain has not answered for it, so there is no divergence to \
-             acknowledge and nothing this command could move.{still}\n  Fund it by sending any \
-             amount to its destination -- `address 0x{}` prints it -- and the next \
-             reconciliation that shows the account makes it an ordinary one, with nothing to \
-             flip. Until then every acting command refuses it the same way.",
+            "{report}account 0x{}: this account is awaiting balance: `add` stored it as new on \
+             this install and the chain has not shown it since, so there is no divergence to \
+             acknowledge and nothing this command could move. {nothing}{still}\n  The node's \
+             \"account not found\" also arrives when a lookup fails or it serves another chain, \
+             and if this seed was used on another install, this wallet cannot tell. The account's \
+             destination is where it is funded -- `address 0x{}` prints it -- and the first \
+             command that sees it on the chain makes it an ordinary account. Until then every \
+             acting command refuses it the same way.",
             hex_bytes(tag),
             hex_bytes(tag)
         )),
@@ -1800,9 +1814,11 @@ fn discovered(sweep: &super::discover::Sweep, cleared: &[u32]) -> Report {
          The extent is 0..={to} because that is what was asked for: `discover --to N` searches \
          0..=N for any N from 1 to {}, and the number searched is on the first line so it can be \
          raised when it is too small. An index the node resolved is added to this store by \
-         `restore --account N`; an index it did not can be stored unfunded by `add --account N`, \
-         which the next reconciliation promotes when the chain shows it. An index you expected \
-         to see and do not is a reason to check the node and the seed, not a verdict.\n\n\
+         `restore --account N`. An index it did not resolve may still have been used, so `add \
+         --account N`, which stores an account as new, is only for one never used anywhere; one \
+         that may have been used or funded is added by `restore --account N` once the node \
+         resolves it. An index you expected to see and do not is a reason to check the node and \
+         the seed, not a verdict.\n\n\
          {}",
         super::args::DISCOVER_MAX_TO,
         match cleared {

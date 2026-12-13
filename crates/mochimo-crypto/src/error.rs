@@ -619,8 +619,10 @@ impl fmt::Display for Error {
             // `restore`.
             Error::Exists { what: "snapshot" } => f.write_str(
                 "keystore: a snapshot already exists in this directory. To make a new store, use \
-                 a different --dir; to add an account to this one, run `restore --account N` \
-                 against it (`address` lists what it holds). Nothing was changed",
+                 a different --dir. To add an account to this one: `restore --account N` for an \
+                 account that may have been used or funded, which asks the chain where its key \
+                 stands; `add --account N` only for one never used anywhere, which stores it as \
+                 new and asks no node (`address` lists what it holds). Nothing was changed",
             ),
             Error::Exists { what } => write!(f, "keystore: {what} already exists"),
             Error::MetaNameReserved => write!(
@@ -766,13 +768,13 @@ impl fmt::Display for Error {
                  because the three causes of divergence have three different correct recoveries"
             ),
             Error::AwaitingBalance => f.write_str(
-                "this account is awaiting balance. It was stored before it was funded, and the \
-                 chain has not answered for it yet, so no operation can act on it: its key has \
-                 never signed from this store, and the chain's \"account not found\" cannot say \
-                 whether that is because the account is new or because it was emptied elsewhere. \
-                 Sending funds to the account's displayed address is the whole of the activation: \
-                 the next reconciliation that shows the account makes it an ordinary one, and \
-                 nothing needs to be flipped",
+                "this account is awaiting balance: `add` stored it as new on this install, and the \
+                 chain has not shown it since -- the node answered \"account not found\". That \
+                 answer also arrives when a lookup fails or the node serves another chain, and if \
+                 this seed was used on another install, this wallet cannot tell. Its balance is \
+                 not yet seen, and no operation acts on it until the chain shows it. Its \
+                 destination is where it is funded (`address` prints it); the first command that \
+                 sees the account on the chain makes it an ordinary one",
             ),
             Error::AwaitingMarkFull { marked } => write!(
                 f,

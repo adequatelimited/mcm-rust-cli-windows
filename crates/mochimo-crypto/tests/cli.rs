@@ -1871,8 +1871,9 @@ fn add_on_a_version_4_store_says_it_is_version_5_until_the_mark_is_cleared() {
     let r = cli::run(ks, MeshClient::new(Chain::new(&[])), &Command::Add { account: None });
     assert_eq!(r.code, Code::Ok, "{}", r.text);
     assert_says(&r, "This store is now format version 5; it was version 4 until this command.", "the crossing");
-    assert_says(&r, "one that reads version 4 and not 5, will not open it until", "who is left behind, and until when");
-    assert_says(&r, "cleared its mark", "what ends it");
+    assert_says(&r, "stays version 5 while an account added here waits for the chain to show it", "until when");
+    assert_says(&r, "one that reads version 4 and not 5, will not open it", "who is left behind");
+    assert_says(&r, "clears that account's mark", "what ends it");
     let tag1 = mochimo_crypto::derive::derive_account_tag(&master(), 1);
     assert_eq!(marked_on_disk(&dir), (vec![tag1], 5), "the added account is not marked");
     let ks = reopen("cli add version again", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
@@ -1974,6 +1975,88 @@ fn discover_and_restore_clear_the_mark_of_a_held_account_the_node_resolves() {
     assert_eq!(r.code, Code::Ok, "{}", r.text);
     assert_says(&r, "nothing was added or moved, and the chain has shown this account", "restore names the clearing");
     assert_eq!(marked_on_disk(&dir), (Vec::new(), 4), "restore did not clear the held account's mark");
+}
+
+/// What an awaiting account's pages say is only what the wallet knows: the
+/// account was stored as new on this install and the chain has not shown it
+/// since; "account not found" also arrives when a lookup fails or the node
+/// serves another chain; and if the seed was used on another install, the
+/// wallet cannot tell. No page claims the chain never answered, that the key
+/// never signed, or prints the awaiting account's balance as a number.
+#[test]
+fn awaiting_pages_say_only_what_the_wallet_knows() {
+    let absent = || MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)]));
+    let stale = ["never answered", "never signed", "stored before it was funded", "stored before it is funded", "whole of the activation", "flipped"];
+    let knows = ["as new on this install", "a lookup fails", "another chain", "cannot tell"];
+    let check = |what: &str, text: &str, needles: &[&str]| {
+        for needle in needles {
+            assert!(text.contains(needle), "{what} does not say {needle:?}:\n{text}");
+        }
+        for claim in stale {
+            assert!(!text.contains(claim), "{what} claims {claim:?}, which the wallet cannot know:\n{text}");
+        }
+    };
+
+    // balance: the row has no figure, and the note says what is known.
+    let (dir, ks) = marked_store("cli-awaiting-texts");
+    let r = cli::run(ks, absent(), &Command::Balance);
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    check("the balance page", &r.text, &knows);
+    let row = r.text.lines().find(|l| l.starts_with(&tag_destination())).unwrap_or_else(|| panic!("no row:\n{}", r.text));
+    assert!(row.contains("balance not yet seen") && row.ends_with("awaiting balance"), "the row: {row:?}");
+    assert!(!row.contains("nanoMCM"), "the awaiting row prints a figure: {row:?}");
+
+    // status: the awaiting page.
+    let ks = reopen("cli awaiting texts status", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, absent(), &Command::Status { tag: TAG, scan_to: None });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    check("the status page", &r.text, &knows);
+    assert_says(&r, "balance  not yet seen", "the status page's balance line");
+
+    // An acting command: the named refusal.
+    let ks = reopen("cli awaiting texts send", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, absent(), &Command::Send(spend()));
+    assert_eq!(r.code, Code::Refused, "{}", r.text);
+    check("the acting refusal", &r.text, &["this account is awaiting balance", "`add` stored it as new on this install", "a lookup fails", "another chain", "cannot tell"]);
+
+    // reconcile: the named refusal.
+    let ks = reopen("cli awaiting texts reconcile", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, absent(), &Command::Reconcile { tag: TAG, advance_to: 1 });
+    assert_eq!(r.code, Code::Refused, "{}", r.text);
+    check("the reconcile refusal", &r.text, &["this account is awaiting balance", "a lookup fails", "another chain", "cannot tell"]);
+
+    // add: the page names when `add` is the route, and when `restore` is.
+    let ks = reopen("cli awaiting texts add", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, absent(), &Command::Add { account: Some(1) });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    check("the add page", &r.text, &["stored as new on this install", "only for an account never used anywhere", "restore --account 1"]);
+}
+
+/// `create`'s refusal of an existing store names both routes to another
+/// account, and when each applies, as the keystore's own refusal does; the
+/// discover page and the help say the same of `add`.
+#[test]
+fn the_routes_to_another_account_are_named_alike_everywhere() {
+    let (dir, ks) = store("cli-routes");
+    drop(ks);
+    let shown: Rc<RefCell<Vec<String>>> = Rc::new(RefCell::new(Vec::new()));
+    let r = create_cmd::orchestrate(
+        dir.path(),
+        false,
+        || Ok(zeroize::Zeroizing::new(test_create_entropy())),
+        || Ok(Recorder::new(Rc::clone(&shown), Vec::new())),
+    );
+    assert_eq!(r.code, Code::Refused, "{}", r.text);
+    for needle in ["use a different --dir", "restore --account N", "may have been used or funded", "`add --account N` only for one never used anywhere"] {
+        assert_says(&r, needle, "create over an existing store");
+    }
+    let ks = reopen("cli routes discover", dir.path()).result.unwrap_or_else(|e| panic!("{e}"));
+    let r = cli::run(ks, MeshClient::new(Chain::new(&[(TAG, ChainState::Absent)])), &Command::Discover { to: 1 });
+    assert_eq!(r.code, Code::Ok, "{}", r.text);
+    assert_says(&r, "is only for one never used anywhere", "the discover page");
+    assert!(!r.text.contains("can be stored unfunded"), "the discover page still offers `add` for any unresolved index:\n{}", r.text);
+    assert!(args::HELP.contains("Only for an account never used"), "the help's `add` entry does not say when it applies");
+    assert!(args::HELP.contains("`add --account N` stores an account as new and is only for one"), "the help's discover text does not say when `add` applies");
 }
 
 // ---------------------------------------------------------------------------
@@ -5101,8 +5184,10 @@ mod pty {
         assert_eq!(o2.code, Some(3), "create over an existing snapshot did not exit 3.\n--- screen ---\n{}\n--- stderr ---\n{}", o2.screen, o2.stderr);
         assert!(o2.stderr.contains("a keystore already exists") && o2.stderr.contains("snapshot is present"), "the refusal does not name the snapshot:\n{}", o2.stderr);
         assert!(
-            o2.stderr.contains("use a different --dir") && o2.stderr.contains("add --account N"),
-            "the refusal names no next step:\n{}",
+            o2.stderr.contains("use a different --dir")
+                && o2.stderr.contains("restore --account N")
+                && o2.stderr.contains("`add --account N` only for one never used anywhere"),
+            "the refusal does not name both routes to another account:\n{}",
             o2.stderr
         );
         assert!(!o2.stderr.contains("lock file"), "the refusal named the lock file rather than the snapshot:\n{}", o2.stderr);

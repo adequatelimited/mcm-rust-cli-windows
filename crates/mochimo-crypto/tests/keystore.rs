@@ -3304,13 +3304,18 @@ fn a_forged_derived_record_that_got_in_without_a_master_is_still_refused_at_sign
 // ---------------------------------------------------------------------------
 
 /// `Exists { what: "snapshot" }` renders with the next step -- a different
-/// `--dir` for a new store, `restore --account N` into this one -- rather
-/// than as a bare "already exists". The other `what`s keep the short form.
+/// `--dir` for a new store, `restore --account N` into this one, and `add
+/// --account N` only for an account never used anywhere -- rather than as a
+/// bare "already exists". The other `what`s keep the short form.
 #[test]
 fn an_existing_snapshot_is_refused_with_the_next_step() {
     let text = format!("{}", Error::Exists { what: "snapshot" });
     assert!(text.contains("use a different --dir"), "no next step for a new store: {text}");
     assert!(text.contains("restore --account N"), "no next step for an account in this store: {text}");
+    assert!(
+        text.contains("`add --account N` only for one never used anywhere"),
+        "the refusal does not say when `add` is the route instead: {text}"
+    );
     assert!(text.contains("Nothing was changed"), "the refusal does not say nothing was changed: {text}");
     assert_eq!(format!("{}", Error::Exists { what: "account tag" }), "keystore: account tag already exists");
     println!("  existing snapshot: the refusal names a different --dir and restore --account N");

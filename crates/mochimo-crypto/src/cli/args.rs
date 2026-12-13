@@ -36,11 +36,12 @@ pub enum Command {
         /// wallet can be restored on a new machine.
         from_phrase: bool,
     },
-    /// Derive account N from the store's master and store it before it is
-    /// funded. Needs no node and no reconciliation: the account is stored as
-    /// an ordinary record at key position 0, which the wallet lists as
-    /// *awaiting balance* until the chain first answers for it. Without
-    /// `--account N`, N is the highest stored derived account index plus one.
+    /// Derive account N from the store's master and store it as new, before
+    /// it is funded. Needs no node and no reconciliation: the account is
+    /// stored at key position 0 with its awaiting-balance mark, so the wallet
+    /// lists it as *awaiting balance* until the chain first shows it. Only
+    /// for an account never used anywhere. Without `--account N`, N is the
+    /// highest stored derived account index plus one.
     Add {
         /// The account index to derive; `None` for the default.
         account: Option<u32>,
@@ -51,8 +52,9 @@ pub enum Command {
     /// without one, every account in the store (needs neither a node nor the
     /// master seed). With `--account N` (exclusive with a tag), the
     /// position-0 address of account N derived from the store's master and
-    /// not stored, so an account can be funded before `add --account N`
-    /// stores it (or `restore --account N` adds it once the chain holds it).
+    /// not stored, so an account can be funded before `restore --account N`
+    /// adds it once the chain holds it (or, for one never used anywhere,
+    /// before `add --account N` stores it as new).
     Address { tag: Option<Tag>, account: Option<u32> },
     /// Lay out, reserve, sign, print the artifact, submit.
     Send(Spend),
@@ -367,12 +369,14 @@ tawara -h | --help | help
   create [--from-phrase]                   make the store and account 0. Generates a
                                            24-word phrase and shows it ONCE, or reads
                                            one you already have. Needs no chain
-  add [--account <N>]                      store account N before it is funded: fund,
-                                           label and share its address now, and it
-                                           becomes an ordinary account the moment the
-                                           chain first shows it. Without --account N,
-                                           N is the highest stored index plus one.
-                                           Needs no chain and works offline
+  add [--account <N>]                      store account N as new, before it is funded:
+                                           share its address now, and it becomes an
+                                           ordinary account the first time the chain
+                                           shows it. Only for an account never used
+                                           anywhere; one that may have been used or
+                                           funded is added by restore --account N.
+                                           Without --account N, N is the highest stored
+                                           index plus one. Needs no chain, works offline
   address [<tag> | --account <N>]          where to receive. With no argument, every
                                            account in the store -- no node, and no
                                            phrase. With a tag, that account's address
@@ -535,9 +539,10 @@ would receive and asks nobody, this one asks the node about a range of accounts 
 call each. An index it reports as not resolved is not an account that does not exist --
 the node answers `account not found` for a tag with no ledger entry, for a tag at zero
 balance, and for a lookup that failed, and tells none of the three apart. An index it
-resolves is added to this store by `restore --account N`; an index it does not can be
-stored unfunded by `add --account N`. `discover` itself writes
-nothing and reserves nothing.
+resolves is added to this store by `restore --account N`. An index it does not resolve
+may still have been used: `add --account N` stores an account as new and is only for one
+never used anywhere. `discover` reserves nothing and adds nothing; its one write is the
+mark it clears for an account `add` stored that the node now resolves.
 
 `--destinations <path>` reads one destination per line, `<to> <amount> [<ref>]`,
 whitespace separated, `#` starting a comment. Blank lines are skipped. Use it when
