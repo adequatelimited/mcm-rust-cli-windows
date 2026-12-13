@@ -1405,8 +1405,10 @@ pub fn resign_outcome<M: Medium, T: Transport>(
 
 /// `reconcile`: the acknowledged advance or rollback, run without a `Wallet`.
 ///
-/// The whole store's report is printed on every path. Exit 0 on the move, 3
-/// on every refusal.
+/// The whole store's report is printed on every path that reaches a
+/// decision. A failed write -- the clearing of shown marks, made ahead of
+/// the move, or the move -- is printed as its error alone, which says what
+/// failed. Exit 0 on the move, 3 on every refusal.
 fn cmd_reconcile<M: Medium, T: Transport>(
     mut store: Keystore<M>,
     client: &MeshClient<T>,
