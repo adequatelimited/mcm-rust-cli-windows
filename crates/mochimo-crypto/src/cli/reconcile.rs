@@ -17,12 +17,22 @@
 //! [`advance_acknowledged`] and [`rollback_acknowledged`] reconcile every
 //! account first and return every report with the decision.
 //!
+//! Reconciling every account is also a sighting of each account `add`
+//! stored as new that the chain shows, so the review clears their
+//! awaiting-balance marks in one commit once its decision is made. For an
+//! advance or a rollback that commit comes after the re-check has matched
+//! and the last cancel check has passed, and before the move: a cancelled
+//! review writes nothing, a failed clearing leaves every index where it
+//! was, and a move that fails after it leaves the account unmarked and
+//! diverged. A review whose re-check fails to match writes nothing either.
+//! [`status`] clears the named account's mark the same way.
+//!
 //! No CLI command holds a `Wallet` and a mutable `Keystore` at once. The
 //! commands that hold a mutable store (`create`, `restore`, `reconcile`)
 //! never reach a signer; `invariants.rs::the_cli_cannot_reach_around_the_wallet`
 //! checks this.
 
-use crate::addr::Tag;
+use crate::addr::{Address, Tag};
 use crate::consts::SEED_LEN;
 use crate::keystore::{Keystore, Medium};
 use crate::mesh::{MeshClient, Transport};
@@ -47,6 +57,9 @@ pub fn scope_to(to: Option<u32>) -> ScanScope {
 /// `status`: the comparison `Wallet::open` makes, for one account, reported
 /// without refusing, including when the account is diverged.
 ///
+/// It only reads. [`status`] is the command's form, which also makes the
+/// awaiting-balance partition and clears a mark the chain has shown.
+///
 /// # Errors
 ///
 /// Returns the account's [`Divergence`] when it does not reconcile.
@@ -60,6 +73,57 @@ pub fn account_status<M: Medium, T: Transport>(
 ) -> core::result::Result<AccountStatus, Divergence> {
     let access = recon::access_for(store, tag, master)?;
     recon::reconcile_account_with(store, client, tag, &access, &scope_to(scan_to), &recon::Cancel::NEVER)
+}
+
+/// What [`status`] found for one account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Status {
+    /// The comparison [`account_status`] makes, and whether this call
+    /// cleared the account's awaiting-balance mark because the chain showed
+    /// the account.
+    Compared {
+        compared: core::result::Result<AccountStatus, Divergence>,
+        cleared: bool,
+    },
+    /// The account is awaiting balance, as `Wallet::open` would partition
+    /// it: `add` stored it as new and it is still marked and at key position
+    /// 0, and the chain answered *account not found*. The address is the one
+    /// it presents at position 0, the one to fund.
+    Awaiting(Address),
+}
+
+/// `status` as the command runs it: [`account_status`], the
+/// awaiting-balance partition `Wallet::open` makes for the account, and the
+/// account's awaiting-balance mark cleared, in one commit before this
+/// returns, when the chain shows it, as `Wallet::open` clears it. An
+/// unmarked account is reported exactly as [`account_status`] reports it,
+/// and its store is not written.
+///
+/// # Errors
+///
+/// [`Error::AwaitingMarkNotCleared`] when the clearing commit failed; the
+/// store is poisoned then.
+pub fn status<M: Medium, T: Transport>(
+    store: &mut Keystore<M>,
+    client: &MeshClient<T>,
+    tag: &Tag,
+    master: Option<&Secret<SEED_LEN>>,
+    scan_to: Option<u32>,
+) -> core::result::Result<Status, Error> {
+    let compared = account_status(store, client, tag, master, scan_to);
+    if let Err(Divergence::TagUnresolved { .. }) = &compared {
+        if let Ok(access) = recon::access_for(store, tag, master) {
+            if let Some(address) = recon::awaiting_balance_candidate(store, tag, &access) {
+                return Ok(Status::Awaiting(address));
+            }
+        }
+    }
+    let shown = match &compared {
+        Ok(_) => true,
+        Err(d) => d.chain_showed_the_tag(),
+    };
+    let cleared = shown && !store.clear_awaiting(core::slice::from_ref(tag))?.is_empty();
+    Ok(Status::Compared { compared, cleared })
 }
 
 /// Which way `reconcile` moves the named account's key index.
@@ -93,6 +157,11 @@ pub enum Outcome {
     RolledBack { index: u32 },
     /// The named account reconciles cleanly; there was nothing to move.
     NothingToReconcile(AccountStatus),
+    /// The named account is awaiting balance, as `Wallet::open` would
+    /// partition it: `add` stored it as new, it is still marked and at key
+    /// position 0, and the chain answered *account not found*. It is not
+    /// diverged, so there is no move to acknowledge.
+    Awaiting,
     /// The named account is diverged and no advance was made. `target` is the
     /// index the live report names when it names one; `None` when advancing
     /// is not the remedy for this divergence (behind, unlocated, unreachable,
@@ -111,10 +180,18 @@ pub enum Outcome {
 /// decision, in tag order, and the decision.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Reviewed {
-    /// The report of every account that did not reconcile, in tag order.
+    /// The report of every account that did not reconcile, in tag order. An
+    /// account awaiting balance is not diverged and has none.
     pub reports: Vec<Divergence>,
     /// The number of accounts in the store.
     pub accounts: usize,
+    /// The accounts whose awaiting-balance mark this review cleared, in tag
+    /// order, because the chain showed them. The clearing commit is made
+    /// once the decision is made, ahead of the move when the decision is an
+    /// advance or a rollback, and not at all when the review is cancelled
+    /// or its re-check before the move fails to match. A move that fails
+    /// after the clearing returns its error, and the marks stay cleared.
+    pub cleared: Vec<Tag>,
     /// The decision.
     pub outcome: Outcome,
 }
@@ -130,7 +207,10 @@ pub struct Reviewed {
 ///
 /// # Errors
 ///
-/// Returns an error if the store cannot be read or the advance fails.
+/// Returns an error if the store cannot be read or the advance fails. The
+/// commit clearing the awaiting-balance marks of accounts the chain showed
+/// is made ahead of the advance, so when it fails
+/// ([`Error::AwaitingMarkNotCleared`]) no index has moved.
 pub fn advance_acknowledged<M: Medium, T: Transport>(
     store: &mut Keystore<M>,
     client: &MeshClient<T>,
@@ -197,7 +277,10 @@ pub fn advance_acknowledged_with_progress<M: Medium, T: Transport>(
 ///
 /// # Errors
 ///
-/// Returns an error if the store cannot be read or the rollback fails.
+/// Returns an error if the store cannot be read or the rollback fails. As
+/// for [`advance_acknowledged`], a failed commit clearing awaiting-balance
+/// marks ([`Error::AwaitingMarkNotCleared`]) comes before the rollback, so
+/// no index has moved then.
 pub fn rollback_acknowledged<M: Medium, T: Transport>(
     store: &mut Keystore<M>,
     client: &MeshClient<T>,
@@ -295,21 +378,28 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
     let mut reviewed = Reviewed {
         reports: Vec::new(),
         accounts,
+        cleared: Vec::new(),
         outcome: Outcome::NotHeld,
     };
     if !tags.contains(tag) {
         return Ok(reviewed);
     }
     let scope = scope_to(Some(to));
+    // The accounts `add` stored as new and no command has seen the chain
+    // show since; an unreadable mark names none (`Wallet::open` reads it the
+    // same way).
+    let marked = store.awaiting_marks().unwrap_or_default();
+    let mut shown: Vec<Tag> = Vec::new();
 
     // Reconcile the whole store: the named account under the raised ceiling,
     // every other under the default scope.
     let mut named: Option<core::result::Result<AccountStatus, Divergence>> = None;
+    let mut named_awaiting = false;
     let of = u32::try_from(accounts).unwrap_or(u32::MAX);
     // The ceiling needs a store read, so it is computed only when progress
     // is reported.
     let watching = progress.is_some();
-    let at = |n: usize, t: &Tag, walked: &ScanScope| Progress {
+    let at = |store: &Keystore<M>, n: usize, t: &Tag, walked: &ScanScope| Progress {
         account: u32::try_from(n).unwrap_or(u32::MAX),
         accounts: of,
         position: 0,
@@ -324,7 +414,7 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
         }
         let this = t == tag;
         let walked = if this { &scope } else { &ScanScope::DIAGNOSTIC };
-        let here = at(n, t, walked);
+        let here = at(store, n, t, walked);
         if let Some(report) = progress.as_deref_mut() {
             report(here);
         }
@@ -334,37 +424,75 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
                 recon::reconcile_account_with(store, client, t, &access, walked, cancel)
             }),
         };
-        if let Err(d) = &result {
-            if d.stopped_by_cancel() {
-                cancelled()?;
+        // An unresolved tag is a divergence, except for an account awaiting
+        // balance, which the wallet's constructor would partition as such by
+        // the same predicate: it is not diverged and has no report.
+        let awaiting = matches!(&result, Err(Divergence::TagUnresolved { .. }))
+            && match recon::access_for(store, t, master) {
+                Ok(access) => recon::awaiting_balance_candidate(store, t, &access).is_some(),
+                Err(_) => false,
+            };
+        match &result {
+            Ok(_) => {
+                if marked.contains(t) {
+                    shown.push(*t);
+                }
             }
-            reviewed.reports.push(d.clone());
+            Err(d) => {
+                if d.stopped_by_cancel() {
+                    cancelled()?;
+                }
+                if marked.contains(t) && d.chain_showed_the_tag() {
+                    shown.push(*t);
+                }
+                if !awaiting {
+                    reviewed.reports.push(d.clone());
+                }
+            }
         }
         if this {
             named = Some(result);
+            named_awaiting = awaiting;
         }
     }
+    // A marked account the chain has shown is an ordinary account from here
+    // on. Its mark is cleared in one commit once the decision is made: for a
+    // decision that moves no index, before it is returned
+    // (`with_marks_cleared`); for an advance or a rollback, ahead of the
+    // move, once the re-check has matched and the last cancel check has
+    // passed (`before_write` below). So a cancelled review writes nothing,
+    // and so does one whose re-check fails to match; a failed clearing
+    // commit poisons the store, is returned in place of the decision, and
+    // leaves every index where it was.
     let divergence = match named {
         Some(Ok(status)) => {
             reviewed.outcome = Outcome::NothingToReconcile(status);
-            return Ok(reviewed);
+            return with_marks_cleared(store, reviewed, &shown);
         }
         Some(Err(d)) => d,
         // Unreachable: `tags.contains(tag)` was checked above.
-        None => return Ok(reviewed),
+        None => return with_marks_cleared(store, reviewed, &shown),
     };
 
     let refused = |target: Option<u32>| match direction {
         Direction::Advance => Outcome::NoAdvance { target },
         Direction::Rollback => Outcome::NoRollback { target },
     };
+
+    // The named account awaiting balance has no divergence to acknowledge in
+    // either direction, so the named refusal is the decision.
+    if named_awaiting {
+        reviewed.outcome = Outcome::Awaiting;
+        return with_marks_cleared(store, reviewed, &shown);
+    }
+
     let Some(ack) = Acknowledged::of(&divergence, direction) else {
         reviewed.outcome = refused(None);
-        return Ok(reviewed);
+        return with_marks_cleared(store, reviewed, &shown);
     };
     if ack.target() != to {
         reviewed.outcome = refused(Some(ack.target()));
-        return Ok(reviewed);
+        return with_marks_cleared(store, reviewed, &shown);
     }
     let access = match recon::access_for(store, tag, master) {
         Ok(a) => a,
@@ -372,22 +500,32 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
         Err(d) => {
             reviewed.reports.push(d);
             reviewed.outcome = refused(None);
-            return Ok(reviewed);
+            return with_marks_cleared(store, reviewed, &shown);
         }
     };
     if cancel.stop() {
         cancelled()?;
     }
-    let here = at(tags.iter().position(|t| t == tag).unwrap_or(0), tag, &scope);
+    let here = at(store, tags.iter().position(|t| t == tag).unwrap_or(0), tag, &scope);
     if let Some(report) = progress.as_deref_mut() {
         report(here);
     }
     // Cancellation is checked once more after the re-check matches and
     // before the write, since the walk checks only before each position.
-    // This extra check is not counted as a walk position.
-    let before_write = || match cancel.stop() {
-        true => Err(Error::Cancelled),
-        false => Ok(()),
+    // This extra check is not counted as a walk position. Past it nothing
+    // cancels the review, so the shown accounts' marks are cleared there,
+    // ahead of the move: a failed clearing leaves the index where it was,
+    // and a move that fails after it leaves the account unmarked and
+    // diverged, as an unmarked account is.
+    let mut cleared: Vec<Tag> = Vec::new();
+    let before_write = |store: &mut Keystore<M>| {
+        if cancel.stop() {
+            return Err(Error::Cancelled);
+        }
+        if !shown.is_empty() {
+            cleared = store.clear_awaiting(&shown)?;
+        }
+        Ok(())
     };
     let (moved, stopped) = recon::watched(cancel, progress, here, |counted| {
         recon::remembered(counted, |walking| match ack {
@@ -420,5 +558,25 @@ fn review_asking<M: Medium, T: Transport, E: From<Error>>(
         Err(e) => return Err(e.into()),
     };
     reviewed.outcome = outcome;
+    reviewed.cleared = cleared;
+    Ok(reviewed)
+}
+
+/// A decision that moves no index, returned once the awaiting-balance marks
+/// of the accounts in `shown` are cleared in one commit
+/// (`Keystore::clear_awaiting`).
+///
+/// # Errors
+///
+/// [`Error::AwaitingMarkNotCleared`] when the commit failed; the store is
+/// poisoned then.
+fn with_marks_cleared<M: Medium, E: From<Error>>(
+    store: &mut Keystore<M>,
+    mut reviewed: Reviewed,
+    shown: &[Tag],
+) -> core::result::Result<Reviewed, E> {
+    if !shown.is_empty() {
+        reviewed.cleared = store.clear_awaiting(shown)?;
+    }
     Ok(reviewed)
 }

@@ -8,11 +8,13 @@
 //!
 //! ```text
 //! PLAINTEXT HEADER, 51 bytes, all of it the AEAD's associated data (AAD):
-//!   magic[8] = "MCMKSTOR" | version u16 = 4 | kdf_id u8 = 1 (Argon2id v1.3)
+//!   magic[8] = "MCMKSTOR" | version u16 = 4, or 5 over a wallet-meta section
+//!   | kdf_id u8 = 1 (Argon2id v1.3)
 //!   | m_cost_kib u32 | t_cost u32 | p_cost u32 | salt[16] | nonce[12]
 //!
-//! CIPHERTEXT, 45 + 195*count bytes (ChaCha20 is a stream cipher, so the
-//! ciphertext is as long as the plaintext):
+//! CIPHERTEXT, 45 + 195*count bytes, then an optional wallet-meta section
+//! (ChaCha20 is a stream cipher, so the ciphertext is as long as the
+//! plaintext):
 //!   generation u64 | count u32 | master_present u8 | master[32]
 //!     (zero when master_present == 0)
 //!   records[count], sorted by tag ascending, no duplicates, 195 bytes each
@@ -32,6 +34,13 @@
 //!       (every field after wots_index is zero when pending == 0; the two
 //!        u64 are zero when figures == 0; spent_index + 1 == wots_index
 //!        when pending != 0)
+//!   wallet-meta section, version 5 only, written exactly when the wallet
+//!   metadata holds a name (at most [`MAX_META_SECTION`] bytes). An image
+//!   with no section is sealed as version 4, and its body is a version-4
+//!   body byte for byte:
+//!     meta_count u16, then that many entries sorted by name byte-ascending:
+//!       name_len u8 | name (printable ASCII, 1..=255 bytes)
+//!       | value_len u16 | value (opaque bytes, never interpreted)
 //!
 //! AEAD TAG, 16 bytes: Poly1305 over the ciphertext with the header as AAD.
 //! (Not a record's `tag[20]`, which is an account identifier.)
@@ -46,8 +55,17 @@
 //! # Plaintext, ciphertext and the tag
 //!
 //! `generation`, `count` and the master seed are encrypted, so a stolen file
-//! does not reveal how many accounts a wallet holds or how often it has been
-//! written. The header holds only what a reader needs before it can decrypt:
+//! does not reveal how often it has been written. Its length and version
+//! word do reveal its shape: ChaCha20 adds nothing to the plaintext and
+//! every field is fixed-width, so an image is `112 + 195 * count` bytes plus
+//! its wallet-meta section, and the plaintext version word says whether a
+//! section is there (5) or not (4). A version-4 image gives its account count
+//! exactly; a version-5 image gives `195 * count` plus the section's length,
+//! from which a reader who knows either learns the other; and copies of one
+//! store -- the two Windows slots, backups -- show by their lengths what
+//! each write added or removed. The section is not padded, so a consumer
+//! that wants a value's size hidden pads the value itself. The header holds
+//! only what a reader needs before it can decrypt:
 //! the KDF's identity and parameters, the salt and the nonce. As AAD they are
 //! authenticated, so rewriting `m_cost` down to make guessing cheap derives a
 //! different key and the tag fails. `read_header` bounds `m_cost`, `t_cost`
@@ -64,13 +82,27 @@
 //!
 //! # Versions
 //!
-//! * **Version 4** is written and read.
+//! * **Version 5** is written while the wallet metadata holds a name, and
+//!   read. It adds one wallet-scoped metadata section after the records
+//!   (see the layout above). The section rides the AEAD body, so it is
+//!   encrypted by construction.
+//! * **Version 4** is written whenever the wallet metadata is empty, and
+//!   read, with 195-byte records and no meta section. Its body layout is
+//!   version 5's without the section, so the version word says whether a
+//!   section follows the records: a store becomes version 5 only by storing
+//!   a name, and is version 4 from the commit that removes its last
+//!   one. A build that reads version 4 and not 5 therefore opens every
+//!   store holding no wallet metadata. A version-5 image with no section,
+//!   which the first version-5 builds sealed for every store, is still read;
+//!   its next commit seals version 4.
 //! * **Version 3** is read, with 178-byte records and reservation figures
-//!   declared absent (`figures: None`); nothing else is reinterpreted. `open`
-//!   never rewrites the file; the next `commit` seals version 4 under the
-//!   next generation, so the nonce is fresh, and `Keystore::upgraded_from`
-//!   reports the upgrade. Older builds then refuse the file as a newer
-//!   version.
+//!   declared absent (`figures: None`); nothing else is reinterpreted.
+//!
+//! `open` never rewrites the file. The next `commit` seals version 4, or 5
+//! if the store then holds wallet metadata, under the next generation, so
+//! the nonce is fresh. When that raises the version, `Keystore::upgraded_from`
+//! reports the upgrade, and builds that read the old version and not the new
+//! one refuse the file as a newer version.
 //! * **Versions 1 and 2** are refused with `UnsupportedVersion`, not
 //!   upgraded. A v1 file lacks the first-key components and stream identity
 //!   an upgrade would need; a v2 file lacks the master seed, which only the
@@ -86,9 +118,19 @@
 //! # Canonical encoding
 //!
 //! Fixed widths make the image length a closed formula of `count`, so the
-//! parser bounds every read before it happens and never indexes. Zero
-//! padding, zero absent fields and tag order are enforced, so one state has
-//! exactly one image. Entropy (the salt and the nonce seed) enters only as
+//! parser bounds every read before it happens and never indexes. The
+//! encoder writes one image per state: zero padding, zero absent fields,
+//! records in tag order, one metadata entry per name in name order, and the
+//! version word its section calls for. The parser enforces every one of
+//! those rules on the records, and refuses a section under any word but
+//! version 5. Within version 5 it reads what only another writer produces
+//! rather than strand the store: no section at all, which the first
+//! version-5 builds wrote, and a section that declares no entry, both read
+//! as the metadata-free state; entries out of name order; and a name given
+//! twice, the last entry read winning. So one
+//! state can be read from more than one image, and the next commit replaces
+//! any of them with the state's own image, which for the metadata-free
+//! state is version 4. Entropy (the salt and the nonce seed) enters only as
 //! parameters, so the image is deterministic for fixed entropy and tests can
 //! pin its bytes.
 //!
@@ -109,7 +151,7 @@
 use core::fmt;
 use std::collections::BTreeMap;
 
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::account::{Account, AccountKind, AccountRecord, KeyMaterial, StreamId, WotsIndex, FIRST_KEY_LEN};
 use crate::addr::Tag;
@@ -119,13 +161,20 @@ use crate::error::{Error, Result};
 use crate::secret::Secret;
 
 pub(crate) const MAGIC: [u8; 8] = *b"MCMKSTOR";
-/// The version this build writes, and the newest it reads. It also reads
-/// [`V3_VERSION`].
-pub(crate) const VERSION: u16 = 4;
-/// The one older version this build reads. A version-3 image uses the same
-/// key derivation, AEAD and header offsets, with 178-byte records and no
-/// reservation figures. The store's next commit, never `open`, re-seals it
-/// as [`VERSION`].
+/// The newest version this build reads, and the version it writes for an
+/// image that carries a wallet-meta section; an image without one is
+/// written as [`V4_VERSION`]. It also reads [`V4_VERSION`] and
+/// [`V3_VERSION`]. `open` never rewrites an image; the store's next commit
+/// re-seals it under the word its metadata calls for (see the module's
+/// version list).
+pub(crate) const VERSION: u16 = 5;
+/// The version-4 word: [`VERSION`]'s record width and body layout without
+/// the wallet-meta section. This build writes it for every image that
+/// carries no section, so a store holding no wallet metadata stays readable
+/// by a build that reads version 4 and not version 5.
+pub(crate) const V4_VERSION: u16 = 4;
+/// The version-3 word: 178-byte records and reservation figures declared
+/// absent (`figures: None`).
 pub(crate) const V3_VERSION: u16 = 3;
 /// The plaintext header, all of it also the AEAD's additional authenticated
 /// data: `magic[8] | version u16 | kdf_id u8 | m_cost u32 | t_cost u32 |
@@ -157,12 +206,24 @@ pub(crate) const TRAILER_LEN: usize = crypt::TAG_LEN;
 /// The most accounts one snapshot holds. The cap exists so `count` from an
 /// untrusted file bounds the allocation.
 pub(crate) const MAX_ACCOUNTS: usize = 1 << 16;
-/// The longest image `read_header` admits: `image_len(MAX_ACCOUNTS)`,
-/// written out as its own sum so the two can be checked against each other
+/// The most bytes the wallet-scoped metadata section may occupy, its
+/// `meta_count` word included. The cap exists so a buggy or hostile writer
+/// cannot balloon the image, and it is enforced at encode and at parse: a
+/// violation refuses the whole file as `Range`, the version-4 answer for
+/// bounds and caps.
+pub(crate) const MAX_META_SECTION: usize = 64 * 1024;
+/// The shortest name one meta entry can carry, in bytes.
+pub(crate) const META_NAME_MIN: usize = 1;
+/// The longest name one meta entry can carry, in bytes. The wire width is
+/// one byte, so this is also the most the field can express.
+pub(crate) const META_NAME_MAX: usize = 255;
+/// The longest image `read_header` admits: the account cap's image with a
+/// full [`MAX_META_SECTION`] section appended, written out as its own sum so
+/// the two can be checked against each other
 /// (`max_image_len_is_the_cap_image_and_one_record_more_is_refused`).
 pub(crate) const MAX_IMAGE_LEN: usize =
-    HEADER_LEN + BODY_HEADER_LEN + MAX_ACCOUNTS * RECORD_LEN + TRAILER_LEN;
-/// The shortest image either read version produces: `image_len(0)`, an empty
+    HEADER_LEN + BODY_HEADER_LEN + MAX_ACCOUNTS * RECORD_LEN + MAX_META_SECTION + TRAILER_LEN;
+/// The shortest image any read version produces: `image_len(0)`, an empty
 /// store. `read_header` reports it as the `min` of its length `Range`.
 pub(crate) const MIN_IMAGE_LEN: usize = HEADER_LEN + BODY_HEADER_LEN + TRAILER_LEN;
 
@@ -227,12 +288,200 @@ pub(crate) struct RecordRef<'a> {
     pub(crate) settled: Option<Pending>,
 }
 
-/// The parsed state: generation and the sorted slots.
+/// The wallet-scoped metadata, in memory: one map from name to value. It is
+/// the library's entire metadata vocabulary -- no typed accessors, no key
+/// registry, no account scope. Names are printable ASCII
+/// ([`META_NAME_MIN`]..=[`META_NAME_MAX`] bytes); a value under a
+/// consumer's name is opaque bytes the library never interprets, validates
+/// or prunes, and the library reads only its own entry, the awaiting-balance
+/// mark under the reserved prefix (`keystore::RESERVED_META_PREFIX`).
+/// `BTreeMap` gives the canonical byte-ascending name order for free.
+///
+/// A consumer may keep private text here, so the map scrubs what it held as
+/// the store body does: every value is a `Zeroizing` buffer, overwritten
+/// when it is replaced, removed or dropped, and every name is overwritten
+/// when its entry is removed or the map is dropped. The `Debug` impl counts
+/// the entries and prints no name and no value. The bounds are I6's: a page
+/// the kernel has written to swap, a core dump or an attached debugger are
+/// outside what an overwrite on drop reaches.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub(crate) struct WalletMeta(BTreeMap<String, Zeroizing<Vec<u8>>>);
+
+impl WalletMeta {
+    /// The value stored under `name`, if any.
+    pub(crate) fn get(&self, name: &str) -> Option<&[u8]> {
+        self.0.get(name).map(|value| value.as_slice())
+    }
+
+    /// Whether a value is stored under `name`.
+    pub(crate) fn contains_key(&self, name: &str) -> bool {
+        self.0.contains_key(name)
+    }
+
+    /// Whether the map holds no entry, so an image of it carries no section.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    /// The number of entries.
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Every entry, in byte-ascending name order: the section's order.
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (&str, &[u8])> {
+        self.0.iter().map(|(name, value)| (name.as_str(), value.as_slice()))
+    }
+
+    /// Store `value` under `name`, replacing any value already there. A name
+    /// already present keeps its stored copy, so no second copy of it is
+    /// made; the replaced value is overwritten as it drops.
+    pub(crate) fn insert(&mut self, name: &str, value: Zeroizing<Vec<u8>>) {
+        match self.0.get_mut(name) {
+            Some(stored) => *stored = value,
+            None => {
+                self.0.insert(name.to_owned(), value);
+            }
+        }
+    }
+
+    /// Remove the entry under `name`, if any, overwriting its name here and
+    /// its value as it drops.
+    pub(crate) fn remove(&mut self, name: &str) {
+        if let Some((mut stored, _value)) = self.0.remove_entry(name) {
+            stored.zeroize();
+        }
+    }
+}
+
+impl Drop for WalletMeta {
+    /// Overwrite every name. Each value is a `Zeroizing` buffer, which
+    /// overwrites itself as the entry drops.
+    fn drop(&mut self) {
+        for (mut name, _value) in core::mem::take(&mut self.0) {
+            name.zeroize();
+        }
+    }
+}
+
+impl fmt::Debug for WalletMeta {
+    /// The number of entries, and nothing a consumer stored.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WalletMeta").field("entries", &self.0.len()).finish()
+    }
+}
+
+/// The parsed state: generation, the sorted slots and the wallet metadata.
 pub(crate) struct Parsed {
     pub(crate) generation: u64,
     pub(crate) slots: BTreeMap<Tag, Slot>,
     /// The master seed, when the store holds one.
     pub(crate) master: Option<Secret<SEED_LEN>>,
+    /// The wallet-scoped metadata, when the image carries a section.
+    pub(crate) meta: WalletMeta,
+}
+
+/// A name is printable ASCII: bytes `0x20..=0x7E`. Both the encoder and the
+/// parser enforce the rule, so every name the library stores can be re-emitted
+/// canonically, and a name can never smuggle a control byte into the section.
+fn is_meta_name_byte(b: u8) -> bool {
+    (0x20..=0x7E).contains(&b)
+}
+
+/// The name rule [`Keystore::set_wallet_meta`] and
+/// [`Keystore::remove_wallet_meta`] enforce before anything is sealed: the
+/// same rule the parser enforces on the wire.
+///
+/// # Errors
+///
+/// [`Error::Range`] for a name outside [`META_NAME_MIN`]..=[`META_NAME_MAX`]
+/// bytes, naming `wallet meta name length`, and for a byte outside printable
+/// ASCII, naming `wallet meta name byte` with the offending byte as `got`.
+pub(crate) fn checked_meta_name(name: &str) -> Result<()> {
+    let bytes = name.as_bytes();
+    if bytes.len() < META_NAME_MIN || bytes.len() > META_NAME_MAX {
+        return Err(Error::Range {
+            what: "wallet meta name length",
+            min: META_NAME_MIN as u64,
+            max: META_NAME_MAX as u64,
+            got: bytes.len() as u64,
+        });
+    }
+    if let Some(&b) = bytes.iter().find(|&&b| !is_meta_name_byte(b)) {
+        return Err(Error::Range {
+            what: "wallet meta name byte",
+            min: 0x20,
+            max: 0x7E,
+            got: u64::from(b),
+        });
+    }
+    Ok(())
+}
+
+/// The section length for `meta`, `None` on overflow: the `meta_count` word
+/// plus one `name_len | name | value_len | value` entry per pair.
+pub(crate) fn meta_section_len(meta: &WalletMeta) -> Option<usize> {
+    let mut total = 2usize;
+    for (name, value) in meta.iter() {
+        total = total.checked_add(1)?.checked_add(name.len())?.checked_add(2)?.checked_add(value.len())?;
+    }
+    Some(total)
+}
+
+/// The canonical wallet-meta section bytes for `meta`, or `None` when the
+/// map is empty: the section is omitted, and [`encode`] seals the image as
+/// version 4. Entries
+/// come out sorted by name byte-ascending, one entry per name -- the
+/// in-memory map is the truth, so duplicates and unsorted input cannot
+/// survive a rewrite. The bytes are a copy of every name and value, so they
+/// are built in a `Zeroizing` buffer allocated at exact capacity, which
+/// never reallocates and is overwritten when [`encode`] drops it.
+///
+/// # Errors
+///
+/// [`Error::Range`] when the section would exceed [`MAX_META_SECTION`], and
+/// [`Error::Corrupt`] when a name in the map breaks the name rule (a map
+/// built only through the parser and `checked_meta_name` cannot hold one).
+fn meta_section(meta: &WalletMeta) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    if meta.is_empty() {
+        return Ok(None);
+    }
+    let len = meta_section_len(meta).ok_or(Error::Corrupt {
+        what: "wallet meta section length overflow",
+        offset: 0,
+    })?;
+    if len > MAX_META_SECTION {
+        return Err(Error::Range {
+            what: "wallet meta section",
+            min: 0,
+            max: MAX_META_SECTION as u64,
+            got: len as u64,
+        });
+    }
+    let mut out: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(len));
+    out.extend_from_slice(&u16::try_from(meta.len()).map_err(|_| Error::Corrupt {
+        what: "wallet meta entry count",
+        offset: 0,
+    })?.to_le_bytes());
+    for (name, value) in meta.iter() {
+        let at = out.len();
+        // The API's own name rule, mapped to the encoder's error: a name in
+        // the in-memory map that breaks it is a writer bug, reported as
+        // `Corrupt` at the entry's offset rather than sealed.
+        checked_meta_name(name).map_err(|_| Error::Corrupt {
+            what: "wallet meta name breaks the name rule",
+            offset: at,
+        })?;
+        let value_len = u16::try_from(value.len()).map_err(|_| Error::Corrupt {
+            what: "wallet meta value length",
+            offset: at,
+        })?;
+        out.push(name.len() as u8);
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(&value_len.to_le_bytes());
+        out.extend_from_slice(value);
+    }
+    Ok(Some(out))
 }
 
 /// The exact image length for `count` records, or `None` on overflow.
@@ -263,23 +512,35 @@ pub(crate) fn body_len_at(version: u16, count: usize) -> Option<usize> {
     count.checked_mul(record_len_at(version))?.checked_add(BODY_HEADER_LEN)
 }
 
-/// Encode a sorted, duplicate-free record list into a canonical image.
+/// Encode a sorted, duplicate-free record list and the wallet metadata into
+/// a canonical image.
 ///
 /// The image lives in a `Zeroizing` buffer allocated at exact capacity, so
 /// it never reallocates and leaves no unzeroed copy behind. The caller
 /// builds from a `BTreeMap`, so order and uniqueness hold; they are checked
-/// anyway, because a wrong image is a corrupt store.
+/// anyway, because a wrong image is a corrupt store. The meta section is
+/// omitted when `meta` is empty, and the image is then sealed under
+/// [`V4_VERSION`], whose body it is byte for byte; with a section it is
+/// sealed under [`VERSION`].
 ///
 /// # Errors
 ///
-/// `Range` when there are more than [`MAX_ACCOUNTS`] records; `Corrupt` when
-/// records are out of order, a record holds both an open and a settled
-/// reservation, or a reservation's `spent_index + 1 != wots_index`; and any
-/// error from the KDF parameter check or the AEAD.
+/// `Range` when there are more than [`MAX_ACCOUNTS`] records or the meta
+/// section would exceed [`MAX_META_SECTION`]; `Corrupt` when records are out
+/// of order, a record holds both an open and a settled reservation, a
+/// reservation's `spent_index + 1 != wots_index`, or a meta name breaks the
+/// name rule; and any error from the KDF parameter check or the AEAD.
+///
+/// The eight inputs are the format's own: the records, the generation, the
+/// master seed, the wallet metadata, the KDF parameters, the salt, the key
+/// and the nonce. A parameter struct would bundle what every caller already
+/// holds separately, so the argument count is allowed.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn encode(
     records: &[RecordRef<'_>],
     generation: u64,
     master: Option<&Secret<SEED_LEN>>,
+    meta: &WalletMeta,
     kdf: Kdf,
     salt: &[u8; crypt::SALT_LEN],
     key: &[u8; crypt::KEY_LEN],
@@ -299,15 +560,25 @@ pub(crate) fn encode(
         max: u64::from(u32::MAX),
         got: records.len() as u64,
     })?;
-    let len = image_len(records.len()).ok_or(Error::Corrupt {
-        what: "image length overflow",
-        offset: 0,
-    })?;
+    // The meta section is built (and capped) before anything is sealed, so a
+    // violation refuses the write instead of producing an out-of-policy file.
+    let meta_bytes = meta_section(meta)?;
+    let len = image_len(records.len())
+        .and_then(|len| len.checked_add(meta_bytes.as_ref().map_or(0, |section| section.len())))
+        .ok_or(Error::Corrupt {
+            what: "image length overflow",
+            offset: 0,
+        })?;
     let kdf = kdf.checked()?;
+    // The version word says whether a wallet-meta section follows the
+    // records: 5 with one, 4 without. A store that holds no metadata so
+    // stays readable by a build that reads version 4 and not 5, and the two
+    // bodies are otherwise one layout.
+    let version = if meta_bytes.is_some() { VERSION } else { V4_VERSION };
     // The plaintext header, which is also the AAD.
     let mut image: Zeroizing<Vec<u8>> = Zeroizing::new(Vec::with_capacity(len));
     image.extend_from_slice(&MAGIC);
-    image.extend_from_slice(&VERSION.to_le_bytes());
+    image.extend_from_slice(&version.to_le_bytes());
     image.push(crypt::KDF_ARGON2ID_V13);
     image.extend_from_slice(&kdf.m_cost_kib.to_le_bytes());
     image.extend_from_slice(&kdf.t_cost.to_le_bytes());
@@ -436,6 +707,11 @@ pub(crate) fn encode(
             }
         }
     }
+    // The wallet-scoped metadata, after the records. `None` when the map is
+    // empty, and the image is then the version-4 image of this state.
+    if let Some(section) = meta_bytes {
+        image.extend_from_slice(&section);
+    }
     // Seal the body in place, with the header as AAD, and append the tag.
     let (header, body) = image.split_at_mut(HEADER_LEN);
     let aad: Vec<u8> = header.to_vec();
@@ -479,13 +755,31 @@ impl<'a> Cursor<'a> {
             }),
         }
     }
+
+    /// A variable-length read of `n` bytes: checked against what remains
+    /// before anything is copied, so no caller can be pushed into an
+    /// allocation the section does not hold. Fails closed with the offset it
+    /// stopped at, like [`Cursor::take`].
+    fn take_slice(&mut self, n: usize, what: &'static str) -> Result<&'a [u8]> {
+        if n > self.rest.len() {
+            return Err(Error::Corrupt {
+                what,
+                offset: self.offset,
+            });
+        }
+        let (head, tail) = self.rest.split_at(n);
+        self.rest = tail;
+        self.offset += n;
+        Ok(head)
+    }
 }
 
 /// An image split into its regions, with the header already parsed and
 /// bounded.
 pub(crate) struct Framed<'a> {
-    /// The file's version word: [`VERSION`] or [`V3_VERSION`]. The body
-    /// parser takes its record width from it.
+    /// The file's version word: [`VERSION`], [`V4_VERSION`] or
+    /// [`V3_VERSION`]. The body parser takes its record width from it, and
+    /// only [`VERSION`] may carry a wallet-meta section.
     pub(crate) version: u16,
     pub(crate) header: Header,
     /// The plaintext header bytes, verbatim, which are also the AAD.
@@ -550,8 +844,8 @@ pub(crate) struct Header {
 /// value before trusting it.
 ///
 /// Checks the length, then the magic, then the version, then the rest.
-/// [`VERSION`] and [`V3_VERSION`] are accepted; their headers share one
-/// layout.
+/// [`VERSION`], [`V4_VERSION`] and [`V3_VERSION`] are accepted; their
+/// headers share one layout.
 ///
 /// # Errors
 ///
@@ -586,7 +880,7 @@ pub(crate) fn read_header(image: &[u8]) -> Result<Framed<'_>> {
         });
     }
     let version = u16::from_le_bytes(*c.take::<2>("version")?);
-    if version != VERSION && version != V3_VERSION {
+    if version != VERSION && version != V4_VERSION && version != V3_VERSION {
         return Err(Error::UnsupportedVersion {
             got: version,
             supported: VERSION,
@@ -650,7 +944,8 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
     crypt::open(key, &f.header.nonce, &aad, &mut body, f.tag)?;
 
     // The bytes are authenticated from here on. The checks below catch
-    // writer bugs and keep one image per state.
+    // writer bugs and keep the records to one image per state; the
+    // wallet-meta section's tolerances are `parse_meta_section`'s.
     let mut c = Cursor {
         rest: &body,
         offset: 0,
@@ -690,15 +985,35 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
         });
     }
     // A version-3 body is `45 + 178 * count`, a version-4 body
-    // `45 + 195 * count`.
-    let expected = body_len_at(f.version, count).ok_or(Error::Corrupt {
+    // `45 + 195 * count`, and a version-5 body that plus an optional
+    // wallet-meta section of at most [`MAX_META_SECTION`] bytes.
+    let base = body_len_at(f.version, count).ok_or(Error::Corrupt {
         what: "image length overflow",
         offset: c.offset,
     })?;
-    if body.len() != expected {
+    if body.len() < base {
         return Err(Error::Corrupt {
             what: "image length disagrees with count",
             offset: c.offset,
+        });
+    }
+    if f.version != VERSION {
+        // Versions 3 and 4 carry no meta section: anything past the records
+        // is a length mismatch, exactly as before version 5 existed.
+        if body.len() != base {
+            return Err(Error::Corrupt {
+                what: "image length disagrees with count",
+                offset: c.offset,
+            });
+        }
+    } else if body.len() - base > MAX_META_SECTION {
+        // The cap, refused before any record byte is read: `Range`, the
+        // version-4 answer for bounds and caps.
+        return Err(Error::Range {
+            what: "wallet meta section",
+            min: 0,
+            max: MAX_META_SECTION as u64,
+            got: (body.len() - base) as u64,
         });
     }
 
@@ -726,8 +1041,9 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
         let pending_flag = c.take::<1>("pending flag")?[0];
         let spent_index = u32::from_le_bytes(*c.take::<4>("spent_index")?);
         let digest = *c.take::<32>("digest")?;
-        // Figures exist only in a version-4 record. A version-3 record ends
-        // at the digest; its figures are absent (`None`), not zero.
+        // Figures exist in a version-4 or version-5 record. A version-3
+        // record ends at the digest; its figures are absent (`None`), not
+        // zero.
         let figures_bytes = if f.version == V3_VERSION {
             None
         } else {
@@ -737,7 +1053,8 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
             Some((flag, reserved_balance, blk_to_live))
         };
 
-        // Canonical rules: the state byte is 0, 1 or 2 (2 only in version 4);
+        // Canonical rules: the state byte is 0, 1 or 2 (2 only in versions 4
+        // and 5);
         // every block field is zero when no block is occupied;
         // `spent_index + 1 == wots_index` when one is; the figures flag is 0
         // or 1, with zero figures when 0.
@@ -873,6 +1190,13 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
             },
         );
     }
+    // The wallet-scoped metadata, version 5 only: everything the records
+    // left, already bounded at MAX_META_SECTION by the length check above.
+    // Versions 3 and 4 never reach this arm with bytes remaining.
+    let mut meta = WalletMeta::default();
+    if f.version == VERSION && !c.rest.is_empty() {
+        meta = parse_meta_section(&mut c)?;
+    }
     if !c.rest.is_empty() {
         // Unreachable given the length check above; kept as a backstop.
         return Err(Error::Corrupt {
@@ -884,7 +1208,70 @@ pub(crate) fn parse_with_key(image: &[u8], key: &[u8; crypt::KEY_LEN]) -> Result
         generation,
         slots,
         master,
+        meta,
     })
+}
+
+/// Parses the wallet-meta section under the cursor: `meta_count u16`, then
+/// that many `name_len u8 | name | value_len u16 | value` entries.
+///
+/// Tolerance is the rule for the bytes on disk -- a hand-written section
+/// must not strand the store: entries need not be sorted, a name appearing
+/// twice resolves last-wins, and a section declaring no entry reads as no
+/// metadata. None of it survives the parse: the in-memory map is sorted
+/// with one entry per name, it is the truth, and the canonical rewrite
+/// emits what it holds -- no section at all, under the version-4 word, for
+/// an empty map. The name rule is not
+/// tolerated: a zero-length name or a byte outside printable ASCII is
+/// refused, as is a section that runs out of bytes mid-entry or carries
+/// bytes past its declared entry count.
+///
+/// Every length is checked against the bytes that remain before anything is
+/// read or allocated, so no entry can push a read past the section.
+///
+/// # Errors
+///
+/// `Corrupt`, with the offset where parsing stopped, for every refusal here.
+fn parse_meta_section(c: &mut Cursor<'_>) -> Result<WalletMeta> {
+    let count = u16::from_le_bytes(*c.take::<2>("wallet meta entry count")?);
+    let mut meta = WalletMeta::default();
+    for _ in 0..count {
+        let at = c.offset;
+        let name_len = c.take::<1>("wallet meta name length")?[0] as usize;
+        if !(META_NAME_MIN..=META_NAME_MAX).contains(&name_len) {
+            return Err(Error::Corrupt {
+                what: "wallet meta name length",
+                offset: at,
+            });
+        }
+        let name_bytes = c.take_slice(name_len, "wallet meta name")?;
+        if name_bytes.iter().any(|&b| !is_meta_name_byte(b)) {
+            return Err(Error::Corrupt {
+                what: "wallet meta name is not printable ASCII",
+                offset: at,
+            });
+        }
+        // A validated printable-ASCII name is UTF-8; refused rather than
+        // trusted, so no path can panic on it (I6).
+        let name = core::str::from_utf8(name_bytes).map_err(|_| Error::Corrupt {
+            what: "wallet meta name is not UTF-8",
+            offset: at,
+        })?;
+        let value_len =
+            usize::from(u16::from_le_bytes(*c.take::<2>("wallet meta value length")?));
+        // Copied out of the decrypted body into a buffer that is overwritten
+        // when it drops, as the body is.
+        let value = Zeroizing::new(c.take_slice(value_len, "wallet meta value")?.to_vec());
+        // Last-wins: a repeated name resolves to the entry read last.
+        meta.insert(name, value);
+    }
+    if !c.rest.is_empty() {
+        return Err(Error::Corrupt {
+            what: "wallet meta trailing bytes",
+            offset: c.offset,
+        });
+    }
+    Ok(meta)
 }
 
 impl fmt::Debug for Parsed {
@@ -1004,6 +1391,7 @@ mod tests {
     fn expected_header(nonce: &[u8; crypt::NONCE_LEN]) -> Vec<u8> {
         let mut h: Vec<u8> = Vec::new();
         h.extend_from_slice(b"MCMKSTOR");
+        // The version-4 word: the image carries no wallet-meta section.
         h.extend_from_slice(&4u16.to_le_bytes());
         h.push(1); // kdf id: Argon2id v0x13
         h.extend_from_slice(&65536u32.to_le_bytes());
@@ -1110,11 +1498,18 @@ mod tests {
     /// `m_cost = 8` and expects `WrongPassword`; with `CHEAP_FOR_TESTS`
     /// (`m_cost_kib` 8) that write would change nothing.
     fn seal_at(records: &[RecordRef<'_>], generation: u64) -> Zeroizing<Vec<u8>> {
+        seal_meta_at(records, generation, &WalletMeta::default())
+    }
+
+    /// [`seal_at`] with a wallet-meta map, so the meta section's known-answer
+    /// tests reach the encoder directly.
+    fn seal_meta_at(records: &[RecordRef<'_>], generation: u64, meta: &WalletMeta) -> Zeroizing<Vec<u8>> {
         let nonce = KAT_NONCE;
         encode(
             records,
             generation,
             None,
+            meta,
             Kdf::RECOMMENDED,
             &TEST_SALT,
             test_key(),
@@ -2102,6 +2497,31 @@ mod tests {
 
     /// [`reseal`] under a given key.
     fn reseal_with(key: &[u8; crypt::KEY_LEN], image: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        reseal_as(key, None, image, edit)
+    }
+
+    /// [`reseal`], sealed under the version-5 word: what a version-5 writer
+    /// seals over a body whose section the edit appends. The encoder writes
+    /// the version-5 word only over a section, so the metadata-free images
+    /// these tests edit carry the version-4 word, under which the same
+    /// section is refused
+    /// (`a_version_3_or_4_image_with_bytes_after_its_records_is_refused`).
+    // Not under Miri: its callers are gated out under Miri.
+    #[cfg(not(miri))]
+    fn reseal_v5(image: &[u8], edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+        reseal_as(test_key(), Some(VERSION), image, edit)
+    }
+
+    /// [`reseal_with`], with the header's version word replaced by `version`
+    /// when one is given. The word is part of the AAD, so the image is opened
+    /// under the header it was sealed with and sealed again under the new
+    /// one.
+    fn reseal_as(
+        key: &[u8; crypt::KEY_LEN],
+        version: Option<u16>,
+        image: &[u8],
+        edit: impl FnOnce(&mut Vec<u8>),
+    ) -> Vec<u8> {
         let f = read_header(image).expect("header");
         let aad = f.aad.to_vec();
         let mut plain: Zeroizing<Vec<u8>> = Zeroizing::new(f.ciphertext.to_vec());
@@ -2109,44 +2529,74 @@ mod tests {
         // A copy of decrypted plaintext, so it is `Zeroizing` too.
         let mut edited: Zeroizing<Vec<u8>> = Zeroizing::new(plain.to_vec());
         edit(&mut edited);
-        let new_tag = crypt::seal(key, &f.header.nonce, &aad, &mut edited).expect("seal");
-        let mut out = aad;
+        let mut header = aad;
+        if let Some(version) = version {
+            header[8..10].copy_from_slice(&version.to_le_bytes());
+        }
+        let new_tag = crypt::seal(key, &f.header.nonce, &header, &mut edited).expect("seal");
+        let mut out = header;
         out.extend_from_slice(&edited);
         out.extend_from_slice(&new_tag);
         out
     }
 
-    /// `MAX_IMAGE_LEN` is the image length at the account cap, and one record
-    /// more is refused. Checked on the length functions and the gate rather
-    /// than by building a full-size image.
+    /// `MAX_IMAGE_LEN` is the image length at the account cap with a full
+    /// meta section, and one record more is refused. Checked on the length
+    /// functions and the gate rather than by building a full-size image.
     ///
-    /// * `image_len(MAX_ACCOUNTS) == MAX_IMAGE_LEN`: the hand-written sum and
-    ///   the formula agree, including `BODY_HEADER_LEN`.
-    /// * `image_len(MAX_ACCOUNTS + 1) > MAX_IMAGE_LEN`.
+    /// * `image_len(MAX_ACCOUNTS) + MAX_META_SECTION == MAX_IMAGE_LEN`: the
+    ///   hand-written sum and the formula agree, including `BODY_HEADER_LEN`
+    ///   and the meta cap.
+    /// * `image_len(MAX_ACCOUNTS + 1) <= MAX_IMAGE_LEN`: the gate admits the
+    ///   account cap's image plus a full meta section, which is what a
+    ///   version-5 writer may produce, so it also admits one record more than
+    ///   the cap, and the length gate is not what refuses that.
+    /// * The count check is: the good image re-sealed with its count word one
+    ///   past the cap is refused as `Range` naming `keystore account count`,
+    ///   over authenticated bytes and before the body's length is compared.
+    ///   The encoder's own refusal is
+    ///   `encode_refuses_one_record_more_than_the_account_cap`.
     /// * `read_header` lets a zeroed buffer of exactly `MAX_IMAGE_LEN` bytes
     ///   past its length gate (it then fails at the magic) and refuses one
     ///   byte more as `Range` naming both bounds.
     /// * `image_len(0) == MIN_IMAGE_LEN`.
     ///
-    /// Not covered: the `count > MAX_ACCOUNTS` refusals in `encode` and
-    /// `parse_with_key`.
+    /// Not covered: an image actually holding `MAX_ACCOUNTS + 1` records
+    /// (about 12.8 MB) is never built; the count word alone reaches the
+    /// check, which runs before the records are read.
     #[test]
     fn max_image_len_is_the_cap_image_and_one_record_more_is_refused() {
         assert_eq!(
-            image_len(MAX_ACCOUNTS),
+            image_len(MAX_ACCOUNTS).map(|len| len + MAX_META_SECTION),
             Some(MAX_IMAGE_LEN),
-            "MAX_IMAGE_LEN is not image_len(MAX_ACCOUNTS): a store at the account cap encodes \
-             and is then refused on read by the length gate. This is the defect the audit \
-             found -- the constant and the formula disagree, by BODY_HEADER_LEN \
-             ({BODY_HEADER_LEN}) when the body header is what was forgotten -- and nothing \
-             below the cap can show it"
+            "MAX_IMAGE_LEN is not image_len(MAX_ACCOUNTS) plus the meta cap: a store at the \
+             account cap with a full wallet-meta section must be exactly the longest image \
+             admitted. This is the defect the audit found -- the constant and the formula \
+             disagree, by BODY_HEADER_LEN ({BODY_HEADER_LEN}) when the body header is what was \
+             forgotten -- and nothing below the cap can show it"
         );
         let one_more =
             image_len(MAX_ACCOUNTS + 1).expect("one record past the cap does not overflow usize");
         assert!(
-            one_more > MAX_IMAGE_LEN,
-            "one record more than the cap ({one_more} bytes) is admitted by MAX_IMAGE_LEN \
-             ({MAX_IMAGE_LEN}); the cap no longer means one record more is refused"
+            one_more <= MAX_IMAGE_LEN,
+            "one record more than the account cap ({one_more} bytes) is now refused by the length \
+             gate ({MAX_IMAGE_LEN}): the meta allowance in MAX_IMAGE_LEN shrank, so this test no \
+             longer states what refuses it"
+        );
+        // So the count check is what refuses it: the good image re-sealed
+        // with its count word one past the cap.
+        let past_cap = u32::try_from(MAX_ACCOUNTS + 1).unwrap_or(u32::MAX);
+        let over_count = reseal(good_image(), |p| p[8..12].copy_from_slice(&past_cap.to_le_bytes()));
+        assert_eq!(
+            parse_with_key(&over_count, test_key()).err(),
+            Some(Error::Range {
+                what: "keystore account count",
+                min: 0,
+                max: MAX_ACCOUNTS as u64,
+                got: u64::from(past_cap),
+            }),
+            "an authenticated image whose count is one past the account cap was not refused by \
+             the count check: with the gate admitting it, nothing else does"
         );
         assert_eq!(
             image_len(0),
@@ -2176,8 +2626,9 @@ mod tests {
              naming both bounds: {verdict:?}"
         );
         println!(
-            "  image cap: image_len({MAX_ACCOUNTS}) == MAX_IMAGE_LEN == {MAX_IMAGE_LEN}; one \
-             record more is {one_more} and refused; the gate admits exactly the cap; \
+            "  image cap: image_len({MAX_ACCOUNTS}) + {MAX_META_SECTION} == MAX_IMAGE_LEN == \
+             {MAX_IMAGE_LEN}; one record more is {one_more}, within the gate, and an image whose \
+             count says so is refused by the count check; the gate admits exactly the cap; \
              image_len(0) == MIN_IMAGE_LEN == {MIN_IMAGE_LEN}"
         );
     }
@@ -2295,7 +2746,7 @@ mod tests {
                     pending,
                     settled,
                 }];
-                let err = encode(&bad, 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
+                let err = encode(&bad, 3, None, &WalletMeta::default(), Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
                 assert!(
                     matches!(
                         err,
@@ -2359,7 +2810,7 @@ mod tests {
                 settled,
             }]
         };
-        let err = encode(&record(Some(block), Some(block)), 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
+        let err = encode(&record(Some(block), Some(block)), 3, None, &WalletMeta::default(), Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
         assert!(
             matches!(
                 err,
@@ -2374,12 +2825,432 @@ mod tests {
         );
         // Controls: either half alone seals and reads back.
         for (what, pending, settled) in [("open", Some(block), None), ("settled", None, Some(block))] {
-            let image = encode(&record(pending, settled), 3, None, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE)
+            let image = encode(&record(pending, settled), 3, None, &WalletMeta::default(), Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE)
                 .unwrap_or_else(|e| panic!("the {what} half alone did not seal: {e}"));
             let parsed = parse_with_key(&image, test_key()).unwrap_or_else(|e| panic!("the {what} half alone did not parse: {e}"));
             let slot = parsed.slots.get(tag).expect("in the parsed state");
             assert_eq!((slot.pending, slot.settled), (pending, settled), "the {what} half did not round-trip");
         }
         println!("  encode: both blocks in one record refused before sealing; each half alone round-trips");
+    }
+
+    /// `encode` refuses one record more than the account cap as `Range`
+    /// naming `keystore account count`, before it reads any record: the
+    /// encoder's half of the count check whose parser half
+    /// `max_image_len_is_the_cap_image_and_one_record_more_is_refused` drives.
+    ///
+    /// Not under Miri: it builds 65,537 record references, which the
+    /// interpreter is slow over, and its account's WOTS+ key generation.
+    #[cfg(not(miri))]
+    #[test]
+    fn encode_refuses_one_record_more_than_the_account_cap() {
+        let (tag, account) = one_account();
+        let records: Vec<RecordRef<'_>> = (0..=MAX_ACCOUNTS)
+            .map(|_| RecordRef {
+                tag: *tag,
+                account,
+                wots_index: account.wots_index(),
+                pending: None,
+                settled: None,
+            })
+            .collect();
+        assert_eq!(records.len(), MAX_ACCOUNTS + 1, "premise: one record more than the cap");
+        let err = encode(&records, 1, None, &WalletMeta::default(), Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
+        assert_eq!(
+            err,
+            Some(Error::Range {
+                what: "keystore account count",
+                min: 0,
+                max: MAX_ACCOUNTS as u64,
+                got: (MAX_ACCOUNTS + 1) as u64,
+            }),
+            "encode did not refuse one record more than the account cap by its count"
+        );
+        println!("  account cap at encode: {} records refused as Range naming the count", records.len());
+    }
+
+    // ---- The wallet-scoped metadata section ------------------------------
+
+    /// A meta map from pairs, for tests that build one in memory.
+    fn meta_map(pairs: &[(&str, &[u8])]) -> WalletMeta {
+        let mut meta = WalletMeta::default();
+        for (name, value) in pairs {
+            meta.insert(name, Zeroizing::new(value.to_vec()));
+        }
+        meta
+    }
+
+    /// A hand-assembled wallet-meta section, independent of the encoder:
+    /// `meta_count u16`, then `name_len u8 | name | value_len u16 | value`
+    /// per entry, in the order given.
+    fn meta_section_bytes(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&u16::try_from(entries.len()).expect("entry count").to_le_bytes());
+        for (name, value) in entries {
+            out.push(u8::try_from(name.len()).expect("name length").to_owned());
+            out.extend_from_slice(name);
+            out.extend_from_slice(&u16::try_from(value.len()).expect("value length").to_le_bytes());
+            out.extend_from_slice(value);
+        }
+        out
+    }
+
+    /// Decrypts an image and returns its plaintext body. The body may hold
+    /// key material (the master seed, imported roots), so it stays in its
+    /// `Zeroizing` wrapper (I6).
+    fn plaintext_of(image: &[u8]) -> Zeroizing<Vec<u8>> {
+        let f = read_header(image).expect("header");
+        let mut plain: Zeroizing<Vec<u8>> = Zeroizing::new(f.ciphertext.to_vec());
+        crypt::open(test_key(), &f.header.nonce, f.aad, &mut plain, f.tag).expect("decrypt");
+        plain
+    }
+
+    /// The version word says whether a wallet-meta section follows the
+    /// records: an image with no metadata is a version-4 image, word and
+    /// body, and only a section makes it version 5.
+    ///
+    /// `expected_body` is assembled by hand to the version-4 layout, the
+    /// layout `testdata/keystore_v4_snapshot.bin` records. With an empty meta
+    /// map the encoder seals the version-4 word over exactly that body, so a
+    /// store holding no metadata stays readable by a build that reads version
+    /// 4 and not 5: the format change costs such a store nothing. With one
+    /// name the word is 5, over the same records followed by the section.
+    #[cfg(not(miri))]
+    #[test]
+    fn a_metadata_free_image_is_a_version_4_image_and_a_section_makes_it_5() {
+        let accts = two_accounts();
+        let image = seal_at(&refs(&accts), 1);
+        assert_eq!(
+            u16::from_le_bytes([image[8], image[9]]),
+            V4_VERSION,
+            "a metadata-free image was not sealed as version 4: a build that reads version 4 and \
+             not 5 would refuse every store that holds no wallet metadata"
+        );
+        // The body, byte for byte, against the version-4 layout.
+        assert_eq!(
+            plaintext_of(&image)[..],
+            expected_body(1)[..],
+            "a metadata-free body is not byte-identical to the version-4 body layout; every \
+             version-4 store's body would change shape on its next commit"
+        );
+        // One name: the version-5 word, over the same records and the section.
+        let with_meta = seal_meta_at(&refs(&accts), 1, &meta_map(&[("a", b"v")]));
+        assert_eq!(
+            u16::from_le_bytes([with_meta[8], with_meta[9]]),
+            VERSION,
+            "an image carrying a wallet-meta section was not sealed as version 5"
+        );
+        assert_eq!(
+            plaintext_of(&with_meta)[..],
+            [&expected_body(1)[..], &meta_section_bytes(&[(b"a", b"v")])[..]].concat()[..],
+            "an image with one name is not the version-4 body followed by its section"
+        );
+        println!(
+            "  version word: a metadata-free image is version 4 with the v4 body layout byte for \
+             byte; one name makes it version 5 over the same records and the section"
+        );
+    }
+
+    /// Versions 3 and 4 carry no wallet-meta section: a version-3 or
+    /// version-4 image with bytes after its records is refused as a length
+    /// mismatch, even when the bytes are a well-formed section and the image
+    /// is authenticated under its own version word.
+    ///
+    /// Each image is re-sealed under its own key and word with one section
+    /// appended: the metadata-free image the encoder seals as version 4, and
+    /// the captured version-3 reservation. Control: the same section after
+    /// the same version-4 body, sealed under the version-5 word, reads as
+    /// that name. The version word alone decides whether a section may
+    /// follow the records, so no state has a second image under the version-4
+    /// word.
+    #[cfg(not(miri))]
+    #[test]
+    fn a_version_3_or_4_image_with_bytes_after_its_records_is_refused() {
+        let section = meta_section_bytes(&[(b"app.example.labels", b"x")]);
+        let append = |p: &mut Vec<u8>| p.extend_from_slice(&section);
+        let v4 = good_image();
+        assert_eq!(u16::from_le_bytes([v4[8], v4[9]]), V4_VERSION, "premise: the metadata-free image is version 4");
+        let v4_with_section = reseal(v4, append);
+        assert!(
+            matches!(
+                parse_with_key(&v4_with_section, test_key()),
+                Err(Error::Corrupt { what: "image length disagrees with count", .. })
+            ),
+            "a version-4 image carrying bytes after its records was not refused as a length \
+             mismatch: the parser takes a section that only version 5 may carry"
+        );
+        assert_eq!(u16::from_le_bytes([V3_RESERVED_SNAPSHOT[8], V3_RESERVED_SNAPSHOT[9]]), V3_VERSION);
+        let v3_with_section = reseal_with(captured_key(), V3_RESERVED_SNAPSHOT, append);
+        assert!(
+            matches!(
+                parse_with_key(&v3_with_section, captured_key()),
+                Err(Error::Corrupt { what: "image length disagrees with count", .. })
+            ),
+            "a version-3 image carrying bytes after its records was not refused as a length mismatch"
+        );
+        // Control: the same bytes after the same body under the version-5 word.
+        let v5 = reseal_v5(v4, append);
+        let parsed = parse_with_key(&v5, test_key()).expect("the section under the version-5 word must parse");
+        assert_eq!(parsed.meta, meta_map(&[("app.example.labels", b"x")]), "the control did not read its section");
+        println!(
+            "  versions 3 and 4: a section after the records is refused as a length mismatch under \
+             each word; the same bytes under the version-5 word read as the name"
+        );
+    }
+
+    /// The meta section's known answer: the encoder's decrypted body matches
+    /// the hand-assembled section byte for byte, and parses back to the map.
+    ///
+    /// Two namespaced keys under one owner convention (`app.example.*`),
+    /// sorted byte-ascending, plus a trailing name that sorts after both.
+    /// An empty value is representable (`value_len == 0`): the library never
+    /// interprets values, so it refuses none.
+    #[cfg(not(miri))]
+    #[test]
+    fn known_answer_meta_section_round_trips_sorted() {
+        let entries: [(&[u8], &[u8]); 3] = [
+            (b"app.example.labels", b"{\"accounts\":{}}"),
+            (b"app.example.order", b""),
+            (b"other.consumer.key", b"\x00\x01\xff"),
+        ];
+        let meta = meta_map(&[
+            ("app.example.labels", b"{\"accounts\":{}}"),
+            ("app.example.order", b""),
+            ("other.consumer.key", b"\x00\x01\xff"),
+        ]);
+        let accts = two_accounts();
+        let image = seal_meta_at(&refs(&accts), 9, &meta);
+
+        // 1. The decrypted body is the version-4 body plus the hand-assembled
+        //    section, byte for byte.
+        let plain = plaintext_of(&image);
+        let base = expected_body(9);
+        let section = meta_section_bytes(&entries);
+        assert_eq!(plain.len(), base.len() + section.len());
+        assert_eq!(&plain[..base.len()], &base[..], "the record body changed");
+        assert_eq!(&plain[base.len()..], &section[..], "the meta section");
+        assert_eq!(image.len(), HEADER_LEN + plain.len() + TRAILER_LEN);
+
+        // 2. It parses back to the map, and the image length formula holds
+        //    with the section's length added.
+        let parsed = parse_with_key(&image, test_key()).expect("parse");
+        assert_eq!(parsed.meta, meta, "the meta map did not round-trip");
+
+        // 3. Re-encoding the parsed state reproduces the same section bytes:
+        //    the map is the truth, and the canonical form is what BTreeMap
+        //    iterates.
+        let again = seal_meta_at(&refs(&accts), 9, &parsed.meta);
+        assert_eq!(plaintext_of(&again)[base.len()..], section, "the canonical rewrite changed the section");
+        println!("  meta KAT: 3 entries round-trip sorted, one with an empty value, one with opaque bytes");
+    }
+
+    /// Duplicate names resolve last-wins, and the canonical rewrite emits one
+    /// sorted entry.
+    ///
+    /// A hand-written section may carry a name twice; tolerance is the rule
+    /// because metadata is presentation data, and a duplicated name must not
+    /// strand a store. The in-memory map is the truth, so the rewrite emits
+    /// exactly one entry.
+    #[cfg(not(miri))]
+    #[test]
+    fn duplicate_meta_names_resolve_last_wins_and_rewrite_canonically() {
+        let accts = two_accounts();
+        let good = seal_at(&refs(&accts), 1);
+        let base = plaintext_of(&good);
+        // The section: "dup" twice, then "solo". Unsorted and duplicated --
+        // neither is canonical, and both must be tolerated on read.
+        let section = meta_section_bytes(&[(b"dup", b"first"), (b"solo", b"s"), (b"dup", b"second")]);
+        let image = reseal_v5(&good, |p| {
+            p.truncate(base.len());
+            p.extend_from_slice(&section);
+        });
+        let roundtripped = plaintext_of(&image);
+        assert_eq!(roundtripped.len(), base.len() + section.len());
+        assert_eq!(&roundtripped[base.len()..], &section[..], "the reseal did not produce the appended section");
+
+        let parsed = parse_with_key(&image, test_key()).expect("a duplicated name must not strand the store");
+        let want = meta_map(&[("dup", b"second"), ("solo", b"s")]);
+        assert_eq!(parsed.meta, want, "the last entry for a name must win");
+
+        // The canonical rewrite emits one sorted entry per name.
+        let rewritten = plaintext_of(&seal_meta_at(&refs(&accts), 1, &parsed.meta));
+        assert_eq!(
+            &rewritten[base.len()..],
+            &meta_section_bytes(&[(b"dup", b"second"), (b"solo", b"s")])[..],
+            "the canonical rewrite did not collapse the duplicate into one sorted entry"
+        );
+        println!("  meta duplicates: last-wins on read, one sorted entry on rewrite");
+    }
+
+    /// A section that declares no entry is read as no metadata, and the
+    /// next commit writes the metadata-free state's own image: no section,
+    /// under the version-4 word. Only another writer produces such a
+    /// section, and reading it keeps that writer's store open.
+    #[cfg(not(miri))]
+    #[test]
+    fn a_meta_section_declaring_no_entry_reads_as_none_and_rewrites_as_version_4() {
+        let accts = two_accounts();
+        let good = seal_at(&refs(&accts), 1);
+        let base = plaintext_of(&good);
+        let empty = reseal_v5(&good, |p| {
+            p.truncate(base.len());
+            p.extend_from_slice(&0u16.to_le_bytes());
+        });
+        let parsed = parse_with_key(&empty, test_key()).expect("a section declaring no entry must not strand the store");
+        assert!(parsed.meta.is_empty(), "a section declaring no entry read as {:?}", parsed.meta);
+        let rewritten = seal_meta_at(&refs(&accts), 1, &parsed.meta);
+        assert_eq!(&rewritten[..], &good[..], "the rewrite is not the metadata-free state's version-4 image");
+        println!("  meta, no entry: read as no metadata, rewritten as the version-4 image byte for byte");
+    }
+
+    /// The 64 KiB cap is refused at encode and at parse, and a section of
+    /// exactly the cap is admitted in both directions.
+    #[cfg(not(miri))]
+    #[test]
+    fn the_meta_cap_is_refused_at_encode_and_at_parse() {
+        let accts = two_accounts();
+        let refs = refs(&accts);
+
+        // At encode: one entry whose section would be 65542 bytes.
+        let too_big = meta_map(&[("k", &[0u8; 65536])]);
+        let err = encode(&refs, 3, None, &too_big, Kdf::RECOMMENDED, &TEST_SALT, test_key(), &KAT_NONCE).err();
+        assert!(
+            matches!(
+                err,
+                Some(Error::Range { what: "wallet meta section", max: 65536, got: 65542, .. })
+            ),
+            "encode did not refuse an oversized meta section as Range: {err:?}"
+        );
+
+        // At parse, via a re-sealed body: a section of 65538 bytes.
+        let good = seal_at(&refs, 1);
+        let base = plaintext_of(&good);
+        let section = meta_section_bytes(&[(b"k", &[0u8; 65532])]);
+        assert_eq!(section.len(), MAX_META_SECTION + 2, "the oversized section is not the size under test");
+        let over = reseal_v5(&good, |p| {
+            p.truncate(base.len());
+            p.extend_from_slice(&section);
+        });
+        assert_eq!(
+            parse_with_key(&over, test_key()).err(),
+            Some(Error::Range {
+                what: "wallet meta section",
+                min: 0,
+                max: MAX_META_SECTION as u64,
+                got: section.len() as u64,
+            }),
+            "an oversized meta section was not refused as Range before any record byte was read"
+        );
+
+        // The boundary: a section of exactly 65536 bytes parses, and its
+        // map re-encodes to the same bytes.
+        let section = meta_section_bytes(&[(b"k", &[0u8; 65530])]);
+        assert_eq!(section.len(), MAX_META_SECTION, "the boundary section is not the size under test");
+        let at_cap = reseal_v5(&good, |p| {
+            p.truncate(base.len());
+            p.extend_from_slice(&section);
+        });
+        let parsed = parse_with_key(&at_cap, test_key()).expect("a section of exactly the cap must parse");
+        assert_eq!(parsed.meta.get("k").map(<[u8]>::len), Some(65530));
+        let rewritten = plaintext_of(&seal_meta_at(&refs, 1, &parsed.meta));
+        assert_eq!(&rewritten[base.len()..], &section[..], "the at-cap section did not re-encode identically");
+        println!("  meta cap: 65542 and 65538 refused as Range in each direction; exactly 65536 admitted");
+    }
+
+    /// The parser refuses a meta name that breaks the name rule: zero
+    /// length, a byte outside printable ASCII, and a name that runs past the
+    /// section. The whole file is refused, at the offset where parsing
+    /// stopped.
+    #[cfg(not(miri))]
+    #[test]
+    fn the_parser_refuses_meta_names_that_break_the_name_rule() {
+        let accts = two_accounts();
+        let good = seal_at(&refs(&accts), 1);
+        let base = plaintext_of(&good);
+        let with_section = |section: &[u8]| {
+            reseal_v5(&good, |p| {
+                p.truncate(base.len());
+                p.extend_from_slice(section);
+            })
+        };
+
+        // A zero-length name.
+        let empty = with_section(&meta_section_bytes(&[(b"", b"v")]));
+        assert!(matches!(
+            parse_with_key(&empty, test_key()),
+            Err(Error::Corrupt { what: "wallet meta name length", .. })
+        ));
+        // A byte outside printable ASCII: a control byte, and one above 0x7E.
+        for bad in [[0x01], [0x1F], [0x7F], [0xC3]] {
+            let name = [bad[0], b'a'];
+            let dirty = with_section(&meta_section_bytes(&[(&name, b"v")]));
+            assert!(
+                matches!(
+                    parse_with_key(&dirty, test_key()),
+                    Err(Error::Corrupt { what: "wallet meta name is not printable ASCII", .. })
+                ),
+                "a name byte {:#04x} was not refused: {bad:?}",
+                bad[0]
+            );
+        }
+        // A declared name longer than the section holds, and a value length
+        // the section does not hold: both refuse where the bytes run out.
+        let mut over_name = meta_section_bytes(&[(b"k", b"v")]);
+        over_name[2] = 9; // name_len, with only one name byte present
+        let short = with_section(&over_name);
+        assert!(matches!(
+            parse_with_key(&short, test_key()),
+            Err(Error::Corrupt { what: "wallet meta name", .. })
+        ));
+        let mut over_value = meta_section_bytes(&[(b"k", b"v")]);
+        let value_at = 2 + 1 + 1;
+        over_value[value_at] = 9;
+        over_value[value_at + 1] = 0; // value_len 9, one byte present
+        let short_value = with_section(&over_value);
+        assert!(matches!(
+            parse_with_key(&short_value, test_key()),
+            Err(Error::Corrupt { what: "wallet meta value", .. })
+        ));
+        // Control: the good image still parses.
+        assert!(parse_with_key(&good, test_key()).is_ok());
+        println!("  meta names: zero-length, non-printable and over-running names refused as Corrupt with an offset");
+    }
+
+    /// The trailing-bytes refusal carries the offset where parsing stopped:
+    /// the end of the last entry read, not the section's start.
+    #[cfg(not(miri))]
+    #[test]
+    fn the_meta_trailing_bytes_refusal_names_where_parsing_stopped() {
+        let accts = two_accounts();
+        let good = seal_at(&refs(&accts), 1);
+        let body_len = plaintext_of(&good).len();
+        // The section declares one entry (2 count + 1 name_len + 1 name +
+        // 2 value_len + 1 value = 7 bytes) and carries one byte past it.
+        let section = meta_section_bytes(&[(b"a", b"v")]);
+        let dirty = reseal_v5(&good, |p| {
+            p.truncate(body_len);
+            p.extend_from_slice(&section);
+            p.push(0);
+        });
+        assert_eq!(
+            parse_with_key(&dirty, test_key()).err(),
+            Some(Error::Corrupt {
+                what: "wallet meta trailing bytes",
+                offset: body_len + 7,
+            }),
+            "the trailing-bytes refusal does not name the offset where parsing stopped"
+        );
+    }
+
+    /// The metadata map's `Debug` counts its entries and prints no name and
+    /// no value: what a consumer keeps there may be private, and a `Debug`
+    /// rendering is how text reaches a log.
+    #[test]
+    fn debug_never_reveals_wallet_metadata() {
+        let meta = meta_map(&[("app.example.labels", b"private label"), ("other.consumer.key", b"\x00\x01\xff")]);
+        let shown = format!("{meta:?}");
+        assert_eq!(shown, "WalletMeta { entries: 2 }", "the metadata's Debug rendering moved");
+        assert!(!shown.contains("app.example") && !shown.contains("other.consumer"), "Debug printed a name: {shown}");
+        assert!(!shown.contains("private label"), "Debug printed a value: {shown}");
     }
 }

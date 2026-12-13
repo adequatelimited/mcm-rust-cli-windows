@@ -36,6 +36,16 @@ pub enum Command {
         /// wallet can be restored on a new machine.
         from_phrase: bool,
     },
+    /// Derive account N from the store's master and store it as new, before
+    /// it is funded. Needs no node and no reconciliation: the account is
+    /// stored at key position 0 with its awaiting-balance mark, so the wallet
+    /// lists it as *awaiting balance* until the chain first shows it. Only
+    /// for an account never used anywhere. Without `--account N`, N is the
+    /// highest stored derived account index plus one.
+    Add {
+        /// The account index to derive; `None` for the default.
+        account: Option<u32>,
+    },
     /// Every account, as reconciliation found it.
     Balance,
     /// Where to receive. With a tag, the address that tag will next present;
@@ -43,7 +53,8 @@ pub enum Command {
     /// master seed). With `--account N` (exclusive with a tag), the
     /// position-0 address of account N derived from the store's master and
     /// not stored, so an account can be funded before `restore --account N`
-    /// adds it.
+    /// adds it once the chain holds it (or, for one never used anywhere,
+    /// before `add --account N` stores it as new).
     Address { tag: Option<Tag>, account: Option<u32> },
     /// Lay out, reserve, sign, print the artifact, submit.
     Send(Spend),
@@ -243,11 +254,11 @@ impl Command {
     /// missing `--node` exactly when this is true.
     ///
     /// The match has no wildcard arm, so a new verb must decide here. Only
-    /// `create` and `address` answer `false`: they open no wallet and send no
-    /// request.
+    /// `create`, `add` and `address` answer `false`: they open no wallet and
+    /// send no request.
     pub fn needs_node(&self) -> bool {
         match self {
-            Command::Create { .. } | Command::Address { .. } => false,
+            Command::Create { .. } | Command::Add { .. } | Command::Address { .. } => false,
             Command::Balance
             | Command::Send(_)
             | Command::Settle { .. }
@@ -358,6 +369,14 @@ tawara -h | --help | help
   create [--from-phrase]                   make the store and account 0. Generates a
                                            24-word phrase and shows it ONCE, or reads
                                            one you already have. Needs no chain
+  add [--account <N>]                      store account N as new, before it is funded:
+                                           share its address now. Once the chain shows
+                                           it, balance, or status for it, makes it
+                                           ordinary. Only for an account never used
+                                           anywhere; one that may have been used or
+                                           funded is added by restore --account N.
+                                           Without --account N, N is the highest stored
+                                           index plus one. Needs no chain, works offline
   address [<tag> | --account <N>]          where to receive. With no argument, every
                                            account in the store -- no node, and no
                                            phrase. With a tag, that account's address
@@ -393,7 +412,7 @@ tawara -h | --help | help
   discover [--to <N>]                      ask the node about accounts 0..=N derived from
                                            this store's seed and print what it said about
                                            each, N defaulting to 64 and running 1..=1024.
-                                           Writes nothing. It reports what the node
+                                           Adds nothing. It reports what the node
                                            ANSWERED and never that an account does not
                                            exist, which it cannot know
   restore --account <N> [--scan-to <M>]    re-derive an account and find its index;
@@ -520,8 +539,10 @@ would receive and asks nobody, this one asks the node about a range of accounts 
 call each. An index it reports as not resolved is not an account that does not exist --
 the node answers `account not found` for a tag with no ledger entry, for a tag at zero
 balance, and for a lookup that failed, and tells none of the three apart. An index it
-resolves is added to this store by `restore --account N`; `discover` itself writes
-nothing and reserves nothing.
+resolves is added to this store by `restore --account N`. An index it does not resolve
+may still have been used: `add --account N` stores an account as new and is only for one
+never used anywhere. `discover` reserves nothing and adds nothing; its one write is the
+mark it clears for an account `add` stored that the node now resolves.
 
 `--destinations <path>` reads one destination per line, `<to> <amount> [<ref>]`,
 whitespace separated, `#` starting a comment. Blank lines are skipped. Use it when
@@ -550,8 +571,8 @@ index walked costs one key derivation: name a number near where the account is. 
 `--scan-to`, `restore` and `status` walk 0..=9999, which is what the only other wallet
 for this chain walks; a search that finds nothing pays for all ten thousand, about
 sixteen seconds, and a search that finds the account stops there and pays nothing.
-create and address need no `--node`; every other command asks a node before it runs
-and requires one. An `http://` node off the loopback interface needs
+create, add and address need no `--node`; every other command asks a node before it
+runs and requires one. An `http://` node off the loopback interface needs
 `--allow-plaintext-node`: the node's answers drive reconciliation and the amounts a
 spend is built from, and on a plaintext link anyone on the path can rewrite them.
 `https://`, and `http://` to 127.0.0.0/8, ::1 or localhost, need no flag.";
@@ -1440,6 +1461,17 @@ pub fn parse(argv: &[String]) -> Result<ParsedArgv, Usage> {
                 from_phrase: bare_flag(&rest, "--from-phrase"),
             }
         }
+        "add" => {
+            reject_unknown_flags(&rest, &["--account"], &[])?;
+            let account = match u64_flag(&rest, "--account")? {
+                None => None,
+                Some(n) => match u32::try_from(n) {
+                    Ok(i) => Some(i),
+                    Err(_) => return Err(Usage(format!("--account: {n} is out of range"))),
+                },
+            };
+            Command::Add { account }
+        }
         "address" => {
             if bare_flag(&rest, "--account") {
                 // Exclusive with a tag: anything beside the flag and its
@@ -1675,7 +1707,7 @@ pub fn parse(argv: &[String]) -> Result<ParsedArgv, Usage> {
         (true, None) => {
             return Err(Usage(format!(
                 "--node is required for `{verb}`, which asks a node before it runs; only \
-                 `create` and `address` work without one"
+                 `create`, `add` and `address` work without one"
             )))
         }
         (_, node) => node,

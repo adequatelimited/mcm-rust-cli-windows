@@ -105,6 +105,11 @@ pub enum Error {
     Exists {
         what: &'static str,
     },
+    /// `Keystore::set_wallet_meta` or `Keystore::remove_wallet_meta` was
+    /// given a name beginning [`crate::keystore::RESERVED_META_PREFIX`],
+    /// which the library keeps for its own state. No consumer can write or
+    /// remove such a name; reading one is permitted.
+    MetaNameReserved,
     /// `cli::create::create` was given a password shorter than
     /// `cli::create::MIN_PASSWORD_LEN`. `chars` and `min` count Unicode
     /// scalar values, not bytes.
@@ -251,6 +256,27 @@ pub enum Error {
     ReconciliationRefused {
         what: &'static str,
     },
+    /// An operation that would act on an account was asked of one the wallet
+    /// holds as awaiting balance: `add` stored it as new on this install, and
+    /// the chain answered *account not found* for it at open. Reading is
+    /// permitted — the address is how the account gets funded — but nothing
+    /// acts until the chain shows the account.
+    AwaitingBalance,
+    /// `add` was asked to store an account as new and the awaiting-balance
+    /// mark has no room for its tag: the wallet metadata section would pass
+    /// its cap. `marked` is how many accounts the mark names already; at 0
+    /// the other metadata fills the section, and the text names the route
+    /// to an account that needs no mark. Nothing was written.
+    AwaitingMarkFull { marked: usize },
+    /// The chain has shown an account the store held as awaiting balance,
+    /// and the commit that clears its mark failed. The handle is poisoned,
+    /// as after every failed commit; `cause` is what failed. The clearing
+    /// comes before every other write of the command that makes it, so
+    /// nothing else was written: `reconcile`'s advance or rollback is not
+    /// made. On Windows the failed step can be the overwrite of the
+    /// superseded copy, made once the cleared image is on disk; the mark is
+    /// cleared then, and the command run again does the rest of its work.
+    AwaitingMarkNotCleared { cause: Box<Error> },
     /// An `OperatorAcknowledgement` does not name the tag and index the store
     /// is currently diverged by.
     AcknowledgementDoesNotMatch,
@@ -512,24 +538,27 @@ impl fmt::Display for Error {
                 if version_arm && got > supported {
                     write!(
                         f,
-                        "keystore snapshot is format version {got}; this build reads versions {} \
-                         and {supported} and writes version {supported}. A version this build does \
-                         not read is not damage: a NEWER build of this wallet wrote this store. Open \
-                         it with a build at least that new, and do not rewrite it or re-add its \
-                         accounts elsewhere -- a reservation open in it can be re-signed only from \
-                         it.",
-                        crate::keystore::format::V3_VERSION
+                        "keystore snapshot is format version {got}; this build reads versions {v3}, \
+                         {v4} and {supported} and writes version {v4}, or version {supported} while \
+                         the store holds wallet metadata. A version this build does not read is \
+                         not damage: a NEWER build of this wallet wrote this store. Open it with a \
+                         build at least that new, and do not rewrite it or re-add its accounts \
+                         elsewhere -- a reservation open in it can be re-signed only from it.",
+                        v3 = crate::keystore::format::V3_VERSION,
+                        v4 = crate::keystore::format::V4_VERSION
                     )?;
                 } else if version_arm {
                     write!(
                         f,
-                        "keystore snapshot is format version {got}; this build reads version \
-                         {supported} (and reads a version-3 store, re-sealing it as version \
-                         {supported} on its first write). A version this \
-                         build does not read is not damage: an older store is migrated by \
-                         re-adding its accounts into a FRESH directory (from the master seed, and \
-                         from each imported account's root and first address), never by rewriting \
-                         it in place."
+                        "keystore snapshot is format version {got}; this build reads versions {v3}, \
+                         {v4} and {supported} and writes version {v4}, or version {supported} while \
+                         the store holds wallet metadata (a version-{v3} store is re-sealed by its \
+                         first write). A version this build does not read is not damage: an older \
+                         store is migrated by re-adding its accounts into a FRESH directory (from \
+                         the master seed, and from each imported account's root and first \
+                         address), never by rewriting it in place.",
+                        v3 = crate::keystore::format::V3_VERSION,
+                        v4 = crate::keystore::format::V4_VERSION
                     )?;
                 } else {
                     write!(
@@ -596,10 +625,20 @@ impl fmt::Display for Error {
             // `restore`.
             Error::Exists { what: "snapshot" } => f.write_str(
                 "keystore: a snapshot already exists in this directory. To make a new store, use \
-                 a different --dir; to add an account to this one, run `restore --account N` \
-                 against it (`address` lists what it holds). Nothing was changed",
+                 a different --dir. To add an account to this one: `restore --account N` for an \
+                 account that may have been used or funded, which asks the chain where its key \
+                 stands; `add --account N` only for one never used anywhere, which stores it as \
+                 new and asks no node (`address` lists what it holds). Nothing was changed",
             ),
             Error::Exists { what } => write!(f, "keystore: {what} already exists"),
+            Error::MetaNameReserved => write!(
+                f,
+                "wallet meta name: names beginning `{}` are reserved for this library's own state, \
+                 so none can be stored or removed through the metadata methods. A consumer keeps \
+                 its keys under its own namespace (for example `app.example.labels`). Nothing was \
+                 written",
+                crate::keystore::RESERVED_META_PREFIX
+            ),
             Error::PasswordTooShort { chars, min } => write!(
                 f,
                 "password is {chars} character(s); this wallet will not seal a store under fewer \
@@ -733,6 +772,55 @@ impl fmt::Display for Error {
                 "this account is not reconciled with the chain ({what}), so no spend operation \
                  on it is permitted. Read the divergence report and act on it; the wallet fails closed \
                  because the three causes of divergence have three different correct recoveries"
+            ),
+            Error::AwaitingBalance => f.write_str(
+                "this account is awaiting balance: `add` stored it as new on this install, and the \
+                 chain has not shown it since -- the node answered \"account not found\". That \
+                 answer also arrives when a lookup fails or the node serves another chain, and if \
+                 this seed was used on another install, this wallet cannot tell. Its balance is \
+                 not yet seen, and no operation acts on it until the chain shows it. Its \
+                 destination is where it is funded (`address` prints it); once the chain shows the \
+                 account, the next `balance`, or `status` for that account, makes it an ordinary \
+                 one",
+            ),
+            // No account is marked, so funding one frees nothing: the other
+            // metadata fills the section, and the route needs no mark.
+            Error::AwaitingMarkFull { marked: 0 } => write!(
+                f,
+                "this store has no room to mark an account as awaiting balance: the other wallet \
+                 metadata kept in it leaves no room for a mark under its {}-byte cap, and no \
+                 account is marked, so funding one frees nothing. Nothing was written. Receiving \
+                 needs no mark: `address --account N` prints the address of an account this store \
+                 does not hold, without storing it -- fund it, then `restore --account N` adds it, \
+                 which stores no mark",
+                crate::keystore::format::MAX_META_SECTION
+            ),
+            Error::AwaitingMarkFull { marked } => write!(
+                f,
+                "this store has no room to mark another account as awaiting balance: the wallet \
+                 metadata, which holds the marks of {marked} account(s) stored as new and not yet \
+                 shown by the chain beside anything else kept there, would pass its {}-byte cap. \
+                 Nothing was written. Once the chain shows one of those accounts, the next \
+                 `balance`, or `status` for that account, clears its mark, so funding one of them \
+                 makes room; an \
+                 account that has been used or funded is added with `restore --account N` \
+                 instead, which stores no mark",
+                crate::keystore::format::MAX_META_SECTION
+            ),
+            Error::AwaitingMarkNotCleared { cause } => write!(
+                f,
+                "the chain has shown an account this store held as awaiting balance, and the \
+                 commit that clears its mark failed ({cause}). That commit comes before every \
+                 other write a command makes, so nothing else was written: no index was moved, \
+                 no account added and nothing signed. The store handle is poisoned, as after every \
+                 failed commit, so nothing more is done with it here: memory and disk may disagree, \
+                 and the write is not retried. Run the command again. The store holds the mark or \
+                 does not, whole either way, and the next `balance`, or `status` for that account, \
+                 clears it once it sees the account on the chain. On Windows a clearing that leaves \
+                 no wallet metadata ends by overwriting the older of the store's two copies, and if \
+                 that is the step that failed, the mark is already cleared: running the command \
+                 again clears nothing more and carries out the rest of the command, and an older \
+                 build of this wallet opens the store only after this build next writes to it"
             ),
             Error::AcknowledgementDoesNotMatch => f.write_str(
                 "this acknowledgement does not name the divergence this store is in now. An \

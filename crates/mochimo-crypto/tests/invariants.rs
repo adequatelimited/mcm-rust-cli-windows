@@ -843,6 +843,24 @@ mod census {
             evidence: "tty password:",
             floor: 4, // measured 4 prompts
         },
+        // --- The `add` command's store write, run end to end through the
+        // shipped binary under a pty ---
+        //
+        // The containment scan above allows `add`'s `.add(` in `src/cli/
+        // add.rs` as a text property; this row shows the shipped binary
+        // driving that path: two adds (the second on the default index),
+        // the duplicate refusal, and the unreachable-node refusal. The floor
+        // is the four prompts the run answers (three `add`s and one
+        // `balance`, each opening the store once); the test prints no other
+        // integer.
+        Row {
+            guard: "the_cli_cannot_reach_around_the_wallet",
+            target: "pty::add_on_a_real_pty_stores_an_account_before_it_is_funded",
+            bin: "cli",
+            tier: Tier::Executed,
+            evidence: "tty add:",
+            floor: 4, // measured 4 prompts
+        },
     ];
 
     /// Targets actually spawned this process, for the census's own report.
@@ -1431,8 +1449,8 @@ fn censused_rows_are_bound_to_live_guards() {
 
     let rows = census::ROWS;
     assert!(
-        rows.len() >= 25,
-        "the census table holds {} row(s); this tree's table holds 26, over 20 \
+        rows.len() >= 26,
+        "the census table holds {} row(s); this tree's table holds 27, over 20 \
          guards. A table that shrank is \
          guards that stopped being censused.",
         rows.len()
@@ -7907,18 +7925,25 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/mod.rs",
         "assert_eq!",
-        3,
+        10,
         "inside the #[cfg(test)] unit-test module: the \
          premise generation, the generation a fresh open reads after the \
-         failed application, and the position it reads.",
+         failed application, and the position it reads. The malformed-mark \
+         test adds seven: the control's account awaiting balance, and per \
+         malformed value the premise that it is on disk, the clearing that \
+         names nothing, the generation unmoved by the refusals and by the \
+         refused open, both accounts counted in the refusal, and the value \
+         unchanged on disk.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/mod.rs",
         "assert!",
-        2,
+        5,
         "same #[cfg(test)] module: the application's refusal is the Range \
          `advance_to` gives, and the handle's next call is Poisoned -- the \
-         assertion the item exists for.",
+         assertion the item exists for. The malformed-mark test adds three: \
+         `add`'s refusal as `Corrupt` naming the malformation, no record \
+         stored by it, and both accounts refused as `TagUnresolved`.",
     ),
     (
         "crates/mochimo-crypto/src/cli/args.rs",
@@ -7996,10 +8021,15 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/mod.rs",
         "panic!",
-        7,
+        21,
         "same #[cfg(test)] module: `unwrap_or_else(|e| panic!(..))` on the \
          steps that must succeed around the one that must fail -- create, \
-         add, the generation reads, the reopen and the view.",
+         add, the generation reads, the reopen and the view. The \
+         malformed-mark test adds fourteen: the same idiom over its store's \
+         setup (create, the marked and the unmarked add, the adoption of the \
+         master) and its reopen, the control's open, and per malformed value \
+         the mark read twice, the generation read three times, the clearing \
+         and the view; and the arm for a wallet that opens when it must not.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/medium.rs",
@@ -8014,7 +8044,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         ".expect()",
-        40,
+        50,
         "inside the #[cfg(test)] KAT module: unwrapping encode/parse on the \
          known-good image, and `Account::import` on the fixture pair the KAT \
          builds its imported record from. Encryption at rest added ten, all in the \
@@ -8022,8 +8052,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          opening in the KAT and the RFC 8439 replay, the Argon2 parameter \
          arms, and `reseal`'s four -- which decrypts, edits the plaintext and \
          seals it again, because reaching a canonicality check now means \
-         producing a file a legitimate writer could have produced. The anchors added fourteen, all in the anchor and provenance tests: the RFC 9106 replay's one, the bridge test's two, and eleven in `published_vector_literals_match_the_vendored_rfc_text` and its helpers -- two `from_utf8` on the vendored texts, and unwraps behind counts the same function has just asserted (`rfc_section`, `hex_run_between`, `hex_run_to_end`, the tag line). The encoder refusal added three: the image-cap test's `image_len(MAX_ACCOUNTS + 1)` (one record past the cap does not overflow), and the encode-refusal test's parse of a consistent reservation and its slot lookup. Format version 4 added nine, net: `captured_key`'s one (the KDF over the version-3 reservation capture's header, at CHEAP_FOR_TESTS -- hours under Miri otherwise); three in the dispatch test's new arms (the v3 capture's header and its parse, the v4-image-under-a-forged-3 open); `reseal`'s four moved into `reseal_with` (which takes the key, so the v3 capture can be re-sealed too) and `reseal` became a call to it, -3 +3; four in the encode-refusal test's new round trips (a reservation with figures, the migrated shape, a settled block); and one in the both-blocks refusal test's account derivation. Test-only; kept in the census rather than parsed \
-         around. The format's non-test code contains no panicking construct \
+         producing a file a legitimate writer could have produced. The anchors added fourteen, all in the anchor and provenance tests: the RFC 9106 replay's one, the bridge test's two, and eleven in `published_vector_literals_match_the_vendored_rfc_text` and its helpers -- two `from_utf8` on the vendored texts, and unwraps behind counts the same function has just asserted (`rfc_section`, `hex_run_between`, `hex_run_to_end`, the tag line). The encoder refusal added three: the image-cap test's `image_len(MAX_ACCOUNTS + 1)` (one record past the cap does not overflow), and the encode-refusal test's parse of a consistent reservation and its slot lookup. Format version 4 added nine, net: `captured_key`'s one (the KDF over the version-3 reservation capture's header, at CHEAP_FOR_TESTS -- hours under Miri otherwise); three in the dispatch test's new arms (the v3 capture's header and its parse, the v4-image-under-a-forged-3 open); `reseal`'s four moved into `reseal_with` (which takes the key, so the v3 capture can be re-sealed too) and `reseal` became a call to it, -3 +3; four in the encode-refusal test's new round trips (a reservation with figures, the migrated shape, a settled block); and one in the both-blocks refusal test's account derivation. The wallet metadata added nine: `plaintext_of`'s two (the header read and the decryption, whose plaintext stays `Zeroizing` because it may hold key material), the hand-assembled section's three width conversions, the meta KAT's parse, the duplicates test's parse of a section that must not strand the store, the at-cap section's parse, and the image-cap test's second `image_len` lookup. The version-4 word for metadata-free images added one, net: `reseal_with`'s three moved into `reseal_as` (which can also seal under the version-5 word, the only word that may carry a section), -3 +3, and the parse of the control in the test that a version-3 or version-4 image is refused with bytes after its records. The account-cap count check removed one: the image-cap test's second `image_len` lookup, in a comparison of one record past the cap with the cap's own image that could not fail; that test now drives the count check itself. The section that declares no entry added one: its parse, which must not strand the store. Test-only; kept in the census rather than parsed \n         around. The format's non-test code contains no panicking construct \
          -- every read goes through a bounded cursor and every failure is a \
          Result, and that is unchanged by the AEAD: `crypt`'s \
          two entry points return `Result` and its one unreachable arm is a \
@@ -8032,7 +8061,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         "assert!",
-        32,
+        43,
         "same #[cfg(test)] KAT module: the malformation rows (each prefix \
          truncation and the variant-specific refusals), which format v2 grew by \
          the derived first-key padding, the two imported-record \
@@ -8042,12 +8071,12 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          mutated an image and recomputed a hash became `assert_eq!` rows \
          against one `WrongPassword`, because the AEAD gives every \
          unauthenticated change the same answer. What is left is the AAD-tamper \
-         refusal, the m_cost cap and the canonicality rows that re-seal. The anchors added seven, all in `published_vector_literals_match_the_vendored_rfc_text` and its `hex_tokens` helper: the version and parameter-line needles, the README's copy of each hash, the RFC 8439 hexdump rows, the two-hex-digit token guard and its non-empty floor, and the tag-line token guard. The encoder refusal added four: the image-cap test's one-record-more arm and its two gate probes (a zeroed buffer of exactly `MAX_IMAGE_LEN` bytes passes the length gate to the magic check; one byte more is `Range` naming both bounds), and the encode-refusal test's loop over four inconsistent reservations. Format version 4 added nine: the malformation table's seven new rows -- the state byte's domain (`bad_state`), the relation in the settled state (`settled_relation`), the figures byte's domain (`bad_figures`), the two `figures == 0 => zeros` rows (a dirty balance, a dirty block-to-live), the state-0 zero rule over the figures flag (`figures_without_block`) and the version-3 arm refusing state 2 on the real capture (`v3_state_2`) -- the dispatch test's forged-word arm over the v4 image (`WrongPassword`, because the version word is inside the AAD), and the both-blocks refusal test's `matches!` on the variant.",
+         refusal, the m_cost cap and the canonicality rows that re-seal. The anchors added seven, all in `published_vector_literals_match_the_vendored_rfc_text` and its `hex_tokens` helper: the version and parameter-line needles, the README's copy of each hash, the RFC 8439 hexdump rows, the two-hex-digit token guard and its non-empty floor, and the tag-line token guard. The encoder refusal added four: the image-cap test's one-record-more arm and its two gate probes (a zeroed buffer of exactly `MAX_IMAGE_LEN` bytes passes the length gate to the magic check; one byte more is `Range` naming both bounds), and the encode-refusal test's loop over four inconsistent reservations. Format version 4 added nine: the malformation table's seven new rows -- the state byte's domain (`bad_state`), the relation in the settled state (`settled_relation`), the figures byte's domain (`bad_figures`), the two `figures == 0 => zeros` rows (a dirty balance, a dirty block-to-live), the state-0 zero rule over the figures flag (`figures_without_block`) and the version-3 arm refusing state 2 on the real capture (`v3_state_2`) -- the dispatch test's forged-word arm over the v4 image (`WrongPassword`, because the version word is inside the AAD), and the both-blocks refusal test's `matches!` on the variant. The wallet metadata added six: the names test's four `matches!` refusals (the zero-length name, the non-printable byte, the over-running name and the over-running value), the cap test's encode-side `Range`, and the control that the good image still parses. The version-4 word for metadata-free images added two: the refusals of a version-4 and a version-3 image carrying bytes after their records. The metadata's redacting `Debug` added two: no name and no value in its rendering. The section that declares no entry added one: it reads as no metadata.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
         "assert_eq!",
-        67,
+        95,
         "same #[cfg(test)] KAT module: the hand-assembled image against \
          encode, the parsed fields against the literals, and the \
          image length against the closed formula plus the captured v1 \
@@ -8059,7 +8088,7 @@ const DECLARED_PANIC_SITES: &[(&str, &str, usize, &str)] = &[
          `the_nonce_does_not_repeat_across_a_forked_store`'s closing arm, \
          asserting `nonce_for` is a function at all -- without it the two \
          inequalities above it are satisfied by a nonce that simply varies, \
-         and nothing repeatable was shown. The anchors added eighteen: the RFC 9106 tag through `crypt::argon2id_v13`, the bridge's agreement, and sixteen in the provenance test and its helpers -- two file hashes, two column-zero heading counts, three label-uniqueness counts, the one-vector and one-tag floors, five RFC 9106 byte runs, the RFC 8439 tag count and its parsed tag. The encoder refusal added four: `image_len(MAX_ACCOUNTS) == MAX_IMAGE_LEN` -- the arm the image-cap defect fails, and the reason the test exists -- and `image_len(0) == MIN_IMAGE_LEN`; and the encode-refusal test's round trip of a consistent reservation, `wots_index` and `pending` each read back. The version refusal added one: the captured version-2 file's verdict -- `UnsupportedVersion` naming its first account -- beside the forged-word arm that names none. Format version 4 added fifteen: nine in the dispatch test -- `read_header` on the v3 pin (version 3, `Kdf::RECOMMENDED`) and the reserved capture read through the public parser (its generation, one derived slot, index 1, the open reservation with `figures: None`, no settled block) -- five in the encode-refusal test's round trips (the figures read back, the migrated shape's `None`, the settled block and both index fields), and one in the both-blocks test (each half alone seals and reads back as itself). The SDK record kind added one: the round-trip test's count of SDK records, which the two-account image must hold none of.",
+         and nothing repeatable was shown. The anchors added eighteen: the RFC 9106 tag through `crypt::argon2id_v13`, the bridge's agreement, and sixteen in the provenance test and its helpers -- two file hashes, two column-zero heading counts, three label-uniqueness counts, the one-vector and one-tag floors, five RFC 9106 byte runs, the RFC 8439 tag count and its parsed tag. The encoder refusal added four: `image_len(MAX_ACCOUNTS) == MAX_IMAGE_LEN` -- the arm the image-cap defect fails, and the reason the test exists -- and `image_len(0) == MIN_IMAGE_LEN`; and the encode-refusal test's round trip of a consistent reservation, `wots_index` and `pending` each read back. The version refusal added one: the captured version-2 file's verdict -- `UnsupportedVersion` naming its first account -- beside the forged-word arm that names none. Format version 4 added fifteen: nine in the dispatch test -- `read_header` on the v3 pin (version 3, `Kdf::RECOMMENDED`) and the reserved capture read through the public parser (its generation, one derived slot, index 1, the open reservation with `figures: None`, no settled block) -- five in the encode-refusal test's round trips (the figures read back, the migrated shape's `None`, the settled block and both index fields), and one in the both-blocks test (each half alone seals and reads back as itself). The SDK record kind added one: the round-trip test's count of SDK records, which the two-account image must hold none of. The wallet metadata added seventeen: nine in the meta KAT (the body length and its three region comparisons, the image length, the parsed map, and the canonical rewrite's section), four in the duplicates test (the reseal's length and section, the last-wins map, the canonical rewrite), five in the cap test (the two section sizes, the parse-side `Range`, the at-cap read-back, the at-cap rewrite), and the byte-identity test's version word and body. The offset pin added one: the trailing-bytes refusal's `assert_eq!` against `Some(Corrupt)` at the offset where parsing stopped. The version-4 word for metadata-free images added five: the version-word test's word and body for an image with one name, beside the metadata-free image's, and in the test refusing a version-3 or version-4 image with bytes after its records, the two captures' version words and the control's parsed name. The account-cap count check added three: the image-cap test's refusal of an image whose count word is one past the cap, and the encode test's premise (65,537 records) and its refusal, both `Range` naming `keystore account count`. The metadata's redacting `Debug` added one: its pinned rendering, which counts the entries. The section that declares no entry added one: its rewrite is the metadata-free state's version-4 image byte for byte.",
     ),
     (
         "crates/mochimo-crypto/src/keystore/format.rs",
@@ -9596,18 +9625,22 @@ fn impl_block(code: &str, header: &str) -> String {
 ///
 /// * no CLI file names `into_parts`, `persist_advance`,
 ///   `persist_advance_to`, `persist_rollback_to`, `sign_spend`,
-///   `resign_reserved`, or a raw signer port;
+///   `resign_reserved`, `set_wallet_meta`, `remove_wallet_meta`, or a raw
+///   signer port;
 /// * each store-writing name is permitted only in the pre-gate module that
-///   owns it: `add` in `create` and `restore`, `Keystore::create` in
-///   `create`, and `advance_after_operator_review` and
-///   `rollback_after_operator_review` (the routes from a report to a moved
-///   index) in `reconcile`;
-/// * every pre-gate module (`create`, `address`, `discover`, `restore`,
-///   `reconcile`) names no `Wallet`.
+///   owns it: `add` in `create` and `restore`; `add_awaiting` in `add` (the
+///   account it stores as new, with its awaiting-balance mark, in one
+///   commit); `clear_awaiting` in `reconcile`, `restore` and `discover` (the
+///   paths that ask the chain about held accounts without a wallet, clearing
+///   the mark of one the chain shows); `Keystore::create` in `create`; and
+///   `advance_after_operator_review` and `rollback_after_operator_review`
+///   (the routes from a report to a moved index) in `reconcile`;
+/// * every pre-gate module (`create`, `add`, `address`, `discover`,
+///   `restore`, `reconcile`) names no `Wallet`.
 ///
 /// So no command holds a `Wallet` and a mutable store at once, and no
-/// command holding a mutable store signs. `restore` needs [`Keystore::add`],
-/// which `Wallet` does not expose.
+/// command holding a mutable store signs. `restore` needs [`Keystore::add`]
+/// and `add` its marking form, which `Wallet` does not expose.
 ///
 /// Needles use the method-call spelling `.name(`, since `persist_advance` is
 /// a prefix of `persist_advance_to`; positive controls assert each needle
@@ -9640,8 +9673,19 @@ fn the_cli_cannot_reach_around_the_wallet() {
     ///
     /// `store_mut` is not listed because no such method exists; its absence
     /// is asserted over `wallet.rs` below.
-    const FORBIDDEN: [(&str, &str); 7] = [
+    const FORBIDDEN: [(&str, &str); 9] = [
         (".into_parts(", "takes the keystore back out of the gated type"),
+        (
+            ".set_wallet_meta(",
+            "writes the wallet metadata, which the command line has no command for; the \
+             library's own entry, the awaiting-balance mark, is written only by \
+             `add_awaiting` and `clear_awaiting`",
+        ),
+        (
+            ".remove_wallet_meta(",
+            "removes wallet metadata, which the command line has no command for; the \
+             awaiting-balance mark is cleared only by `clear_awaiting`, on the chain's answer",
+        ),
         (".persist_advance(", "reserves an index with no plan behind it"),
         (
             ".persist_advance_to(",
@@ -9663,8 +9707,13 @@ fn the_cli_cannot_reach_around_the_wallet() {
     /// member may write. `advance_after_operator_review(` has no leading dot:
     /// it is a free function in `recon` as well as a `Wallet` method, and
     /// either spelling outside `reconcile` is the defect.
-    const STORE_WRITERS: [(&str, &[&str]); 4] = [
+    const STORE_WRITERS: [(&str, &[&str]); 6] = [
         (".add(", &["src/cli/create.rs", "src/cli/restore.rs"]),
+        (".add_awaiting(", &["src/cli/add.rs"]),
+        (
+            ".clear_awaiting(",
+            &["src/cli/reconcile.rs", "src/cli/restore.rs", "src/cli/discover.rs"],
+        ),
         ("advance_after_operator_review(", &["src/cli/reconcile.rs"]),
         ("rollback_after_operator_review(", &["src/cli/reconcile.rs"]),
         ("Keystore::create", &["src/cli/create.rs"]),
@@ -9674,13 +9723,14 @@ fn the_cli_cannot_reach_around_the_wallet() {
     /// `Wallet` and no signer, so none holds a wallet and a mutable store at
     /// once, and its only store writes are those STORE_WRITERS permits.
     ///
-    /// `create` and `address` need no reconciled state; `restore` constructs
-    /// one; `reconcile` repairs one (through a function taking an
+    /// `create`, `add` and `address` need no reconciled state; `restore`
+    /// constructs one; `reconcile` repairs one (through a function taking an
     /// `OperatorAcknowledgement` built from a `Divergence`) and so cannot run
     /// behind a constructor that refuses that state; `discover` asks the node
     /// about tags the store does not hold.
-    const PRE_GATE: [&str; 5] = [
+    const PRE_GATE: [&str; 6] = [
         "src/cli/create.rs",
+        "src/cli/add.rs",
         "src/cli/address.rs",
         "src/cli/discover.rs",
         "src/cli/restore.rs",
@@ -9849,6 +9899,28 @@ fn the_cli_cannot_reach_around_the_wallet() {
                 );
             } else {
                 println!("  tty password: {PTY_PASSWORD} censused, the shared prompt reached a pty with stderr redirected");
+            }
+
+            // The `add` allow-list entry above is a text property too: it
+            // says `src/cli/add.rs` may name `.add_awaiting(` and nothing
+            // else may.
+            // The thing that establishes the shipped binary actually drives
+            // that path -- storing an account before it is funded, the
+            // default and explicit indices, the duplicate refusal, and the
+            // unreachable node that still refuses to start -- is the pty
+            // harness.
+            const PTY_ADD: &str = "pty::add_on_a_real_pty_stores_an_account_before_it_is_funded";
+            if let Some(gap) = census::not_built_here(PTY_ADD) {
+                println!("  tty add: {gap}");
+            } else if let Err(why) = census::check("the_cli_cannot_reach_around_the_wallet", PTY_ADD) {
+                panic!(
+                    "{path}: the `add` store-writer allow-list is a text property and the \
+                     thing that establishes the command behind it works end to end is the pty \
+                     harness -- which is not running: {PTY_ADD} must be in tests/cli.rs, run, \
+                     pass and print `tty add:` with at least 4.\n{why}"
+                );
+            } else {
+                println!("  tty add: {PTY_ADD} censused, the shipped binary stored accounts before funding on a pty");
             }
         }
         if PRE_GATE.iter().any(|m| path.ends_with(m)) {

@@ -11,54 +11,203 @@
 //! store's format-version change from where the store was open.
 
 use super::outcome::{
-    AccountLine, Decided, Outcome, Shipped, StakeInfoPage, StakingContext, StakingRefusal, StakingShipped, Upgraded,
-    ValidatorShipped,
+    AccountLine, Decided, Lowered, Lowering, Outcome, Shipped, StakeInfoPage, StakingContext, StakingRefusal,
+    StakingShipped, Upgrade, Upgraded, ValidatorShipped,
 };
 use super::{
     cannot_render, destination, hex_bytes, no_such_account, reservation_lines, state_of, Code,
     Report,
 };
+use crate::addr::Tag;
 use crate::recon::AccountStatus;
+use crate::wallet::AwaitingBalance;
 
-/// The note shown when the command upgraded the store's format version.
+/// The note shown when the command raised the store's format version. It
+/// names the version written, and says that an older build will no longer
+/// open the store only for a version higher than the one found, the only
+/// change [`Upgraded`] carries.
 fn upgrade(upgraded: Upgraded) -> String {
     match upgraded {
-        Some(from) => format!(
-            "\n\nThis store was written in format version {} by this command (it was version {from} \
-             until now). An older build of this wallet will no longer open \
-             it; this build and later ones do. Nothing was retyped and nothing needs to be.",
-            crate::keystore::format::VERSION
+        Some(Upgrade { from, to }) if to > from => format!(
+            "\n\nThis store was written in format version {to} by this command (it was version \
+             {from} until now). An older build of this wallet, one that reads version {from} and \
+             not {to}, will no longer open it; this build and later ones do. Nothing was retyped \
+             and nothing needs to be."
         ),
-        None => String::new(),
+        _ => String::new(),
     }
 }
 
-fn balance(accounts: &[AccountLine]) -> Report {
-    if accounts.is_empty() {
+/// The note `add` prints when the account's awaiting-balance mark raised
+/// the store's format version. Once the mark is cleared and no other wallet
+/// metadata is left, the store is written as version 4, and the note says
+/// when. From version 4 that is the version it had; from an older one it is
+/// not, so the note also names the builds that will not open the store
+/// again. Any other crossing gets [`upgrade`]'s note.
+fn added_upgrade(upgraded: Upgraded) -> String {
+    let v4 = crate::keystore::format::V4_VERSION;
+    match upgraded {
+        Some(Upgrade { from, to }) if to > from && from == v4 => format!(
+            "\n\nThis store is now format version {to}; it was version {from} until this command. It \
+             stays version {to} while an account added here waits for the chain to show it, or while \
+             anything else is kept in the wallet metadata, and until then an older build of this \
+             wallet, one that reads version {from} and not {to}, will not open it. Once the chain \
+             shows an added account, the next `balance`, or `status` naming it, clears that \
+             account's mark. Nothing was retyped and nothing needs to be."
+        ),
+        Some(Upgrade { from, to }) if to > from && from < v4 => format!(
+            "\n\nThis store is now format version {to}; it was version {from} until this command. It \
+             stays version {to} while an account added here waits for the chain to show it, or while \
+             anything else is kept in the wallet metadata, and until then an older build of this \
+             wallet, one that reads version {v4} and not {to}, will not open it. Once the chain \
+             shows an added account, the next `balance`, or `status` naming it, clears that \
+             account's mark, and when no wallet metadata is left the store is written as version {v4}, not {from}: an \
+             older build that reads version {from} and not {v4} will not open it again. Nothing was \
+             retyped and nothing needs to be."
+        ),
+        other => upgrade(other),
+    }
+}
+
+/// The note a page that reports a clearing of the awaiting-balance mark
+/// carries when that clearing took the last wallet metadata out of the
+/// store: the version it is now, and the builds that open it again. It does
+/// not say the store is that version again: a store `add` raised from an
+/// older version never was. Empty for a clearing beside which other
+/// metadata keeps the version, as for every page that cleared nothing.
+fn lowered_note(lowered: Lowered) -> String {
+    match lowered {
+        Some(Lowering { from, to }) if to < from => format!(
+            "\n\nThis store is now format version {to}: clearing the awaiting-balance mark left it \
+             holding no wallet metadata, and it was version {from} until this command. An older \
+             build of this wallet, one that reads version {to} and not {from}, opens it again."
+        ),
+        _ => String::new(),
+    }
+}
+
+/// The warning `add` prints for an index past the range `discover` searches
+/// by default, which a recovery from the phrase finds only by naming it;
+/// empty for an index within it. A default index follows the highest stored
+/// one, so the warning says so when the index was the default.
+fn past_discover(account: u32, defaulted: bool) -> String {
+    use super::args::{DISCOVER_DEFAULT_TO, DISCOVER_MAX_TO};
+    if account <= DISCOVER_DEFAULT_TO {
+        return String::new();
+    }
+    let reach = match account <= DISCOVER_MAX_TO {
+        true => format!("only `discover --to {account}` reaches it"),
+        false => format!(
+            "no `discover` reaches it -- `--to` stops at {DISCOVER_MAX_TO} -- and only `restore \
+             --account {account}`, naming it, finds it"
+        ),
+    };
+    let followed = match defaulted {
+        false => String::new(),
+        true => " It was chosen as the highest stored index plus one, so every later `add` \
+                  without --account follows it past the range as well, until an index is named."
+            .to_string(),
+    };
+    format!(
+        "\n\nRECORD THIS INDEX: account {account} lies past index {DISCOVER_DEFAULT_TO}, the last one \
+         `discover` searches unless told otherwise, so in a recovery from the phrase {reach}. \
+         Keep {account} with the phrase.{followed}"
+    )
+}
+
+/// What a page says when the command cleared the awaiting-balance mark of
+/// the account it is about, because the chain showed it.
+const MARK_CLEARED: &str = "the chain has shown this account, which `add` stored as new on this \
+     install, so its awaiting-balance mark was cleared, and it is an ordinary account from now on";
+
+/// What a restore or an import says about an account the store already held
+/// at the index the chain names: nothing added or moved, and the mark
+/// cleared when the account had one.
+fn held_in_place(stored: u32, cleared: bool) -> String {
+    match cleared {
+        false => format!("already in the store, at that same index {stored}; nothing was written"),
+        true => format!("already in the store, at that same index {stored}; nothing was added or moved, and {MARK_CLEARED}"),
+    }
+}
+
+/// Whether a restore or import refusal is the failed commit clearing a held
+/// account's awaiting-balance mark. The clearing error's own text says what
+/// the store holds after it, the mark or not, so the page does not add that
+/// nothing was written.
+fn clearing_failed(failure: &crate::recon::RestoreFailure) -> bool {
+    matches!(
+        failure,
+        crate::recon::RestoreFailure::CannotStore {
+            cause: crate::Error::AwaitingMarkNotCleared { .. },
+            ..
+        }
+    )
+}
+
+/// The sentence a held account's not-moved line ends with when the chain's
+/// answer cleared its mark; empty otherwise.
+fn cleared_beside(cleared: bool) -> String {
+    match cleared {
+        false => String::new(),
+        true => format!(" Separately, {MARK_CLEARED}."),
+    }
+}
+
+fn balance(accounts: &[AccountLine], awaiting: &[AwaitingBalance]) -> Report {
+    if accounts.is_empty() && awaiting.is_empty() {
         return Report::ok("no accounts in this store.".into());
     }
     let mut out = String::new();
-    for AccountLine { tag, status } in accounts {
-        let state = state_of(status);
-        let dest = match destination(tag) {
-            Ok(d) => d,
-            Err(e) => return cannot_render(tag, &e),
-        };
-        out.push_str(&format!(
-            "{dest:<width$}  {:>20} nanoMCM spendable  index {}  {}\n",
-            status.balance(),
-            status.index().get(),
-            state,
-            width = crate::addr::TAG_BASE58_MAX_CHARS
-        ));
-        if let AccountStatus::SpendOutstanding {
-            spent_index,
-            reservation,
-            ..
-        } = status
-        {
-            out.push_str(&reservation_lines(*spent_index, reservation, "    "));
+    // Reconciled and awaiting accounts are merged in tag order, the store's
+    // own order; both arrive sorted, so a merge by tag keeps the whole list
+    // sorted.
+    let mut rows: Vec<Row<'_>> = Vec::with_capacity(accounts.len() + awaiting.len());
+    let mut rest = awaiting.iter().peekable();
+    for line in accounts {
+        while let Some(a) = rest.next_if(|a| a.tag < line.tag) {
+            rows.push(Row::Awaiting(a));
         }
+        rows.push(Row::Reconciled(line));
+    }
+    rows.extend(rest.map(Row::Awaiting));
+    for row in &rows {
+        match row {
+            Row::Awaiting(a) => match balance_row(&mut out, &a.tag, None, 0, "awaiting balance") {
+                Ok(()) => {}
+                Err(report) => return report,
+            },
+            Row::Reconciled(AccountLine { tag, status }) => {
+                match balance_row(
+                    &mut out,
+                    tag,
+                    Some(status.balance()),
+                    status.index().get(),
+                    &state_of(status),
+                ) {
+                    Ok(()) => {}
+                    Err(report) => return report,
+                }
+                if let AccountStatus::SpendOutstanding {
+                    spent_index,
+                    reservation,
+                    ..
+                } = status
+                {
+                    out.push_str(&reservation_lines(*spent_index, reservation, "    "));
+                }
+            }
+        }
+    }
+    if !awaiting.is_empty() {
+        out.push_str(
+            "\nAWAITING BALANCE: stored as new on this install by `add`, and not yet shown by the \
+             chain -- the node answered \"account not found\", which is also its answer when a \
+             lookup fails or when it serves another chain. If this seed was used on another \
+             install, this wallet cannot tell. Its balance is not yet seen and is counted in no \
+             figure here, and no operation acts on it until the chain shows it; then the next \
+             `balance`, or `status` for that account, makes it an ordinary account. `address` \
+             prints its destination.\n",
+        );
     }
     out.push_str(
         "\nEach figure is the SPENDABLE balance, the only one a send is laid out against. Staked \
@@ -68,11 +217,47 @@ fn balance(accounts: &[AccountLine]) -> Report {
     Report::ok(out)
 }
 
+/// One line of the balance listing: a reconciled account, or one awaiting
+/// balance. Only for the merge that keeps the listing in tag order.
+enum Row<'a> {
+    Reconciled(&'a AccountLine),
+    Awaiting(&'a AwaitingBalance),
+}
+
+/// One row of the balance listing, shared by reconciled and awaiting
+/// accounts: the destination, the spendable balance in nanoMCM, the key
+/// position and the state. An awaiting account's balance is `None`: the
+/// chain has not shown it, so the row says so in the figure's column rather
+/// than print a number, and the account is counted in no figure.
+fn balance_row(
+    out: &mut String,
+    tag: &Tag,
+    balance: Option<u64>,
+    index: u32,
+    state: &str,
+) -> Result<(), Report> {
+    let dest = match destination(tag) {
+        Ok(d) => d,
+        Err(e) => return Err(cannot_render(tag, &e)),
+    };
+    let figure = match balance {
+        Some(b) => format!("{b:>20} nanoMCM spendable"),
+        // As wide as the figure above, so the columns stay aligned.
+        None => format!("{:>38}", "balance not yet seen"),
+    };
+    out.push_str(&format!(
+        "{dest:<width$}  {figure}  index {index}  {state}\n",
+        width = crate::addr::TAG_BASE58_MAX_CHARS
+    ));
+    Ok(())
+}
+
 fn accounts(held: &[super::address::Held]) -> Report {
     if held.is_empty() {
         return Report::ok(
             "no accounts in this store. `create` makes one; `restore --account N` adds one the \
-             chain already knows."
+             chain already knows or that may have been used; `add --account N` stores one as new, \
+             only for an account never used anywhere."
                 .into(),
         );
     }
@@ -117,7 +302,7 @@ pub fn render(decided: &Decided) -> Report {
 
 fn outcome(outcome: &Outcome) -> Report {
     match outcome {
-        Outcome::Balance { accounts: a } => balance(a),
+        Outcome::Balance { accounts: a, awaiting } => balance(a, awaiting),
         Outcome::Accounts { held } => accounts(held),
 
         Outcome::Address {
@@ -142,11 +327,45 @@ fn outcome(outcome: &Outcome) -> Report {
             )),
         },
 
+        Outcome::Added {
+            added,
+            upgraded,
+            defaulted,
+        } => {
+            let dest = match destination(&added.tag) {
+                Ok(d) => d,
+                Err(e) => return cannot_render(&added.tag, &e),
+            };
+            Report::ok(format!(
+                "added account {account}\n  destination  {dest}\n  address      {}\n  index        0\n\
+                 \nAWAITING BALANCE: stored as new on this install, and marked so in the store. \
+                 `balance` lists it from now on, and every acting command refuses it with \"this \
+                 account is awaiting balance\" until the chain shows it. Fund it by sending any \
+                 amount to the DESTINATION on the first indented line above -- the form every \
+                 Mochimo wallet takes. The indented `address` is the 40-byte entry the ledger will \
+                 hold; it is not a destination.\n\nNo node was asked and nothing here needs one: \
+                 `add` works offline and air-gapped, and so does `address`, which prints this \
+                 destination again. Once the chain shows the account, the next `balance` or \
+                 `status <destination>` clears the mark, and the account is an ordinary one from \
+                 then on.\n\n`add` is only for an account never used anywhere. \
+                 One that may have been used or funded -- from this seed on another install, or \
+                 from an older copy of this store -- goes into the store through `restore \
+                 --account {account}`, which asks the chain where its key stands; this store \
+                 cannot tell the two apart.{}{}",
+                hex_bytes(&added.address),
+                past_discover(added.account, *defaulted),
+                added_upgrade(*upgraded),
+                account = added.account
+            ))
+        }
+
         Outcome::Restored {
             account,
             found,
             held_at,
+            cleared,
             upgraded,
+            lowered,
         } => {
             let restored_tag = match destination(&found.tag) {
                 Ok(d) => d,
@@ -154,31 +373,30 @@ fn outcome(outcome: &Outcome) -> Report {
             };
             let what = match held_at {
                 None => "added to the store at that index, in one write".to_string(),
-                Some(stored) if *stored == found.index => format!(
-                    "already in the store, at that same index {}; nothing was written",
-                    stored.get()
-                ),
+                Some(stored) if *stored == found.index => held_in_place(stored.get(), *cleared),
                 Some(stored) => format!(
                     "ALREADY IN THE STORE, at index {} -- and NOT moved. Restore builds an \
                      account the store lacks; moving one it holds is reconciliation, which \
                      shows you the whole store's report first. Run `status 0x{}` to see it and \
-                     `reconcile 0x{} --advance-to {}` to act on it.",
+                     `reconcile 0x{} --advance-to {}` to act on it.{}",
                     stored.get(),
                     hex_bytes(&found.tag),
                     hex_bytes(&found.tag),
-                    found.index.get()
+                    found.index.get(),
+                    cleared_beside(*cleared)
                 ),
             };
             Report::ok(format!(
                 "restored account {account}\n  destination  {}\n  index    {} (from the chain, \
                  never assumed)\n  address  {}\n  balance  {} nanoMCM\n  {what}\n\nthe index came from \
                  scanning derived addresses against the one the chain holds for this tag. \
-                 Position 0 is a match like any other, never a default.{}",
+                 Position 0 is a match like any other, never a default.{}{}",
                 restored_tag,
                 found.index.get(),
                 hex_bytes(&found.address),
                 found.balance,
-                upgrade(*upgraded)
+                upgrade(*upgraded),
+                lowered_note(*lowered)
             ))
         }
 
@@ -213,8 +431,9 @@ fn outcome(outcome: &Outcome) -> Report {
         Outcome::NoAccountToAddress { tag } => Report::refused(format!(
             "no account for the tag {} in this store -- that is the tag you named, in hex so it \
              cannot be mistaken for somewhere to send funds.\n  `create` makes an account; \
-             `restore --account N` adds one the chain already knows; `address` with no argument \
-             lists what is here.",
+             `restore --account N` adds one the chain already knows or that may have been used; \
+             `add --account N` stores one as new, only for an account never used anywhere; \
+             `address` with no argument lists what is here.",
             hex_bytes(tag)
         )),
 
@@ -323,13 +542,51 @@ fn outcome(outcome: &Outcome) -> Report {
              {SUBMIT_NOTHING}"
         )),
 
-        Outcome::Status { tag, status } => status_page(tag, status),
-        Outcome::StatusDiverged { tag, divergence } => match destination(tag) {
+        Outcome::Status {
+            tag,
+            status,
+            cleared,
+            lowered,
+        } => {
+            let mut page = status_page(tag, status);
+            if *cleared && page.code == Code::Ok {
+                page.text.push_str(&format!("\n\nOne write was made: {MARK_CLEARED}."));
+                page.text.push_str(&lowered_note(*lowered));
+            }
+            page
+        }
+        Outcome::StatusAwaiting { tag, address } => match destination(tag) {
+            Err(e) => cannot_render(tag, &e),
+            Ok(dest) => Report::ok(format!(
+                "{dest}\n  balance  not yet seen\n  index    0\n  state    AWAITING BALANCE -- `add` \
+                 stored this account as new on this install, and the chain has not shown it \
+                 since: asked just now, the node answered \"account not found\". That answer also \
+                 arrives when a lookup fails or the node serves another chain, and if this seed \
+                 was used on another install, this wallet cannot tell. Nothing acts on the account \
+                 until the chain shows it.\n  address  {}\n\nThe first line is the DESTINATION to \
+                 fund -- the form every Mochimo wallet takes. The indented `address` is the 40-byte \
+                 entry the ledger will hold; it is not a destination. Once the chain shows the \
+                 account, the next `balance`, or `status` for this account, clears its mark, and it \
+                 is an ordinary account from then on. Nothing was changed.",
+                hex_bytes(address)
+            )),
+        },
+        Outcome::StatusDiverged {
+            tag,
+            divergence,
+            cleared,
+            lowered,
+        } => match destination(tag) {
             Err(e) => cannot_render(tag, &e),
             Ok(dest) => Report::ok(format!(
                 "{dest}\n  state    DIVERGED -- every operation on this account is refused \
-                 until it is reconciled. Other accounts in this store are not. Nothing was changed.\n\n{divergence}{}",
-                super::next_steps(core::slice::from_ref(&**divergence))
+                 until it is reconciled. Other accounts in this store are not. {}\n\n{divergence}{}{}",
+                match cleared {
+                    false => "Nothing was changed.".to_string(),
+                    true => format!("Nothing was changed but this: {MARK_CLEARED}."),
+                },
+                super::next_steps(core::slice::from_ref(&**divergence)),
+                lowered_note(*lowered)
             )),
         },
         Outcome::StatusRefused { divergence } => Report::refused(format!("{divergence}")),
@@ -339,9 +596,22 @@ fn outcome(outcome: &Outcome) -> Report {
             to,
             reviewed,
             upgraded,
-        } => reconciled(tag, *to, reviewed, *upgraded),
+            lowered,
+        } => {
+            let mut page = reconciled(tag, *to, reviewed, *upgraded);
+            page.text.push_str(&lowered_note(*lowered));
+            page
+        }
 
-        Outcome::Discovered { sweep } => discovered(sweep),
+        Outcome::Discovered {
+            sweep,
+            cleared,
+            lowered,
+        } => {
+            let mut page = discovered(sweep, cleared);
+            page.text.push_str(&lowered_note(*lowered));
+            page
+        }
         Outcome::DiscoverNeedsMaster => Report::refused(
             "this store holds no master seed (its accounts are imported), so no account index \
              can be derived from it and there is nothing to sweep; `address` with no argument \
@@ -405,30 +675,64 @@ fn outcome(outcome: &Outcome) -> Report {
             text: format!("{refusal}{}", super::next_steps(&refusal.diverged)),
             code: Code::StartupRefused,
         },
-        Outcome::ValidatorSent { shipped, entitlement } => validator_sent(shipped, entitlement.as_ref()),
+        Outcome::ValidatorSent {
+            shipped,
+            entitlement,
+            upgraded,
+        } => validator_sent(shipped, entitlement.as_ref(), *upgraded),
         Outcome::ValidatorResigned { shipped } => validator_resigned(shipped),
         Outcome::ImportNeedsTheTerminal => Report::refused(
             "import reads the SDK master seed from the terminal, and this caller gave none. \
              Nothing was written."
                 .into(),
         ),
-        Outcome::Imported { account, found, held_at } => imported(*account, found, held_at.as_ref()),
-        Outcome::ImportRefused { account, failure } => Report::refused(format!(
-            "import of SDK account {account}: {failure}\n  Nothing was written to the store."
-        )),
+        Outcome::Imported {
+            account,
+            found,
+            held_at,
+            cleared,
+            upgraded,
+            lowered,
+        } => {
+            let mut page = imported(*account, found, held_at.as_ref(), *cleared, *upgraded);
+            page.text.push_str(&lowered_note(*lowered));
+            page
+        }
+        Outcome::ImportRefused { account, failure } => Report::refused(match clearing_failed(failure) {
+            true => format!("import of SDK account {account}: {failure}"),
+            false => format!("import of SDK account {account}: {failure}\n  Nothing was written to the store."),
+        }),
         Outcome::EntitlementRead { tag, reading, ledger } => entitlement_page(tag, reading, ledger),
         Outcome::ExtensionImported {
             account_index,
             recorded,
             found,
             held_at,
-        } => extension_imported(*account_index, *recorded, found, held_at.as_ref()),
-        Outcome::ExtensionImportRefused { tag, failure } => Report::refused(format!(
-            "import of the export's account for 0x{}: {failure}\n  Nothing was written to the store, \
-             and nothing the export decrypted to was written anywhere.",
-            hex_bytes(tag)
-        )),
-        Outcome::StakingSent { shipped, context } => staking_sent(shipped, context),
+            cleared,
+            upgraded,
+            lowered,
+        } => {
+            let mut page = extension_imported(*account_index, *recorded, found, held_at.as_ref(), *cleared, *upgraded);
+            page.text.push_str(&lowered_note(*lowered));
+            page
+        }
+        Outcome::ExtensionImportRefused { tag, failure } => Report::refused(match clearing_failed(failure) {
+            true => format!(
+                "import of the export's account for 0x{}: {failure}\n  Nothing the export decrypted \
+                 to was written anywhere.",
+                hex_bytes(tag)
+            ),
+            false => format!(
+                "import of the export's account for 0x{}: {failure}\n  Nothing was written to the \
+                 store, and nothing the export decrypted to was written anywhere.",
+                hex_bytes(tag)
+            ),
+        }),
+        Outcome::StakingSent {
+            shipped,
+            context,
+            upgraded,
+        } => staking_sent(shipped, context, *upgraded),
         Outcome::StakingRefused { tag, refusal } => staking_refused(tag, refusal),
         Outcome::StakeInfo(page) => stake_info(page),
         Outcome::HandledBeforeTheWallet => {
@@ -709,7 +1013,11 @@ fn entitlement_line(e: &crate::entitlement::Entitlement) -> String {
     }
 }
 
-fn validator_sent(s: &ValidatorShipped, entitlement: Option<&crate::entitlement::Entitlement>) -> Report {
+fn validator_sent(
+    s: &ValidatorShipped,
+    entitlement: Option<&crate::entitlement::Entitlement>,
+    upgraded: Upgraded,
+) -> Report {
     let settle_arg = match destination(&s.source) {
         Ok(d) => d,
         Err(e) => return cannot_render(&s.source, &e),
@@ -728,6 +1036,7 @@ fn validator_sent(s: &ValidatorShipped, entitlement: Option<&crate::entitlement:
         "For a validator transaction `--resign` is the recovery: the same verb with the same \
          parameters and `--resign` reproduces these bytes and writes them again.\n",
     );
+    page.push_str(&upgrade(upgraded));
     let code = validator_tail(&mut page, s, &settle_arg, super::SEND_REFUSAL);
     Report { text: page, code }
 }
@@ -774,6 +1083,8 @@ fn imported(
     account: u32,
     found: &crate::recon::RestoredAccount,
     held_at: Option<&crate::account::WotsIndex>,
+    cleared: bool,
+    upgraded: Upgraded,
 ) -> Report {
     let dest = match destination(&found.tag) {
         Ok(d) => d,
@@ -781,24 +1092,24 @@ fn imported(
     };
     let what = match held_at {
         None => "added to the store at that index, in one write, as an SDK account".to_string(),
-        Some(stored) if *stored == found.index => {
-            format!("already in the store, at that same index {}; nothing was written", stored.get())
-        }
+        Some(stored) if *stored == found.index => held_in_place(stored.get(), cleared),
         Some(stored) => format!(
             "ALREADY IN THE STORE, at index {} -- and NOT moved. Run `status 0x{}` to see the \
-             whole report.",
+             whole report.{}",
             stored.get(),
-            hex_bytes(&found.tag)
+            hex_bytes(&found.tag),
+            cleared_beside(cleared)
         ),
     };
     Report::ok(format!(
         "imported SDK account {account}\n  destination  {dest}\n  index    {} (from the chain, \
          never assumed; index 0 is the implicit key, tag and hash equal)\n  address  {}\n  balance  \
          {} nanoMCM\n  {what}\n\nThe store keeps the SDK account seed, not the master seed you \
-         typed: the master is in no file this program writes.",
+         typed: the master is in no file this program writes.{}",
         found.index.get(),
         hex_bytes(&found.address),
-        found.balance
+        found.balance,
+        upgrade(upgraded)
     ))
 }
 
@@ -807,6 +1118,8 @@ fn extension_imported(
     recorded: crate::account::WotsIndex,
     found: &crate::recon::RestoredAccount,
     held_at: Option<&crate::account::WotsIndex>,
+    cleared: bool,
+    upgraded: Upgraded,
 ) -> Report {
     let dest = match destination(&found.tag) {
         Ok(d) => d,
@@ -814,13 +1127,12 @@ fn extension_imported(
     };
     let what = match held_at {
         None => "added to the store at that index, in one write, as an imported account".to_string(),
-        Some(stored) if *stored == found.index => {
-            format!("already in the store, at that same index {}; nothing was written", stored.get())
-        }
+        Some(stored) if *stored == found.index => held_in_place(stored.get(), cleared),
         Some(stored) => format!(
-            "ALREADY IN THE STORE, at index {} -- and NOT moved. Run `status 0x{}` to see the whole report.",
+            "ALREADY IN THE STORE, at index {} -- and NOT moved. Run `status 0x{}` to see the whole report.{}",
             stored.get(),
-            hex_bytes(&found.tag)
+            hex_bytes(&found.tag),
+            cleared_beside(cleared)
         ),
     };
     let disagreed = if recorded == found.index {
@@ -840,10 +1152,11 @@ fn extension_imported(
          this tag, its account seed regenerates its first address and that address hashes to the \
          tag, and the export's master seed at index {account_index} derives the same seed and tag. \
          The store keeps the account seed and the first key's public parts, encrypted; the master \
-         seed and the decrypted export were held in memory only.",
+         seed and the decrypted export were held in memory only.{}",
         found.index.get(),
         hex_bytes(&found.address),
-        found.balance
+        found.balance,
+        upgrade(upgraded)
     ))
 }
 
@@ -1071,7 +1384,7 @@ does not disclose them -- and a staking transaction from such a tag is included 
 and binds nothing. A tag bound as a validator's delegate must not sign \
 anything with this wallet: the node refuses it after the key has signed.";
 
-fn staking_sent(s: &StakingShipped, c: &StakingContext) -> Report {
+fn staking_sent(s: &StakingShipped, c: &StakingContext, upgraded: Upgraded) -> Report {
     let settle_arg = match destination(&s.source) {
         Ok(d) => d,
         Err(e) => return cannot_render(&s.source, &e),
@@ -1095,6 +1408,7 @@ fn staking_sent(s: &StakingShipped, c: &StakingContext) -> Report {
         "For a staking transaction `--resign` is the recovery: the same verb with the same parameters \
          and `--resign` reproduces these bytes and writes them again.\n",
     );
+    page.push_str(&upgrade(upgraded));
     let code = match &s.submitted {
         Ok(id) => {
             page.push_str(&super::submitted_block(id, &settle_arg));
@@ -1490,6 +1804,22 @@ fn reconciled(
         }
         r
     };
+    // The one write a review makes besides its decision's own: clearing the
+    // awaiting-balance marks of accounts the chain showed.
+    let (report, nothing) = match reviewed.cleared.as_slice() {
+        [] => (report, "Nothing was written."),
+        cleared => (
+            format!(
+                "{report}One write was made besides this decision's: the chain has shown {} \
+                 account(s) that `add` stored as new on this install ({}), so their \
+                 awaiting-balance marks were cleared, and each is an ordinary account from now \
+                 on.\n\n",
+                cleared.len(),
+                cleared.iter().map(|t| format!("0x{}", hex_bytes(t))).collect::<Vec<_>>().join(", ")
+            ),
+            "Nothing else was written.",
+        ),
+    };
     let others = reviewed.reports.iter().filter(|d| d.tag() != *tag).count();
     let still = if others > 0 {
         format!(
@@ -1502,6 +1832,18 @@ fn reconciled(
     };
     match &reviewed.outcome {
         Reconcile::NotHeld => Report::refused(no_such_account(tag)),
+        Reconcile::Awaiting => Report::refused(format!(
+            "{report}account 0x{}: this account is awaiting balance: `add` stored it as new on \
+             this install and the chain has not shown it since, so there is no divergence to \
+             acknowledge and nothing this command could move. {nothing}{still}\n  The node's \
+             \"account not found\" also arrives when a lookup fails or it serves another chain, \
+             and if this seed was used on another install, this wallet cannot tell. The account's \
+             destination is where it is funded -- `address 0x{}` prints it -- and once the chain \
+             shows it, the next `balance`, or `status` for that account, makes it an ordinary \
+             account. Until then every acting command refuses it the same way.",
+            hex_bytes(tag),
+            hex_bytes(tag)
+        )),
         Reconcile::NothingToReconcile(_) => Report::refused(format!(
             "{report}account 0x{}: not diverged; there is nothing to reconcile.{still}",
             hex_bytes(tag)
@@ -1510,21 +1852,21 @@ fn reconciled(
             "{report}This divergence has no advance to acknowledge. Advancing is only correct \
              when the chain is AHEAD of the local index, at an index the walk confirmed; the \
              report above says what the walk found, and for this account it walked indices 0 \
-             through {to} as well as the window. Nothing was written.{still}"
+             through {to} as well as the window. {nothing}{still}"
         )),
         Reconcile::NoAdvance { target: Some(t) } => Report::refused(format!(
             "{report}--advance-to {to} does not match the index this divergence reports \
-             ({t}). Type the number in the report above. Nothing was written.{still}"
+             ({t}). Type the number in the report above. {nothing}{still}"
         )),
         Reconcile::NoRollback { target: None } => Report::refused(format!(
             "{report}This divergence has no rollback to acknowledge. Rolling back is only for an \
              account the chain shows BEHIND the local index, at an index the walk confirmed; the \
              report above says what the walk found, and for this account it walked indices 0 \
-             through {to} as well as the window. Nothing was written.{still}"
+             through {to} as well as the window. {nothing}{still}"
         )),
         Reconcile::NoRollback { target: Some(t) } => Report::refused(format!(
             "{report}--rollback-to {to} does not match the index this divergence reports \
-             ({t}). Nothing was written.{still}"
+             ({t}). {nothing}{still}"
         )),
         Reconcile::RolledBack { index } => Report::ok(format!(
             "{report}rolled account 0x{} back to index {index}. Index {index} was derived and its \
@@ -1546,7 +1888,7 @@ fn reconciled(
     }
 }
 
-fn discovered(sweep: &super::discover::Sweep) -> Report {
+fn discovered(sweep: &super::discover::Sweep, cleared: &[u32]) -> Report {
     let to = sweep.to;
     let mut rows = String::new();
     let mut unresolved: Vec<u32> = Vec::new();
@@ -1608,11 +1950,25 @@ fn discovered(sweep: &super::discover::Sweep) -> Report {
          The extent is 0..={to} because that is what was asked for: `discover --to N` searches \
          0..=N for any N from 1 to {}, and the number searched is on the first line so it can be \
          raised when it is too small. An index the node resolved is added to this store by \
-         `restore --account N`. An index you expected to see and do not is a reason to check the \
-         node and the seed, not a verdict.\n\n\
-         Nothing was written: no account was added, nothing reserved, nothing signed, and the \
-         store is unchanged.",
-        super::args::DISCOVER_MAX_TO
+         `restore --account N`. An index it did not resolve may still have been used, so `add \
+         --account N`, which stores an account as new, is only for one never used anywhere; one \
+         that may have been used or funded is added by `restore --account N` once the node \
+         resolves it. An index you expected to see and do not is a reason to check the node and \
+         the seed, not a verdict.\n\n\
+         {}",
+        super::args::DISCOVER_MAX_TO,
+        match cleared {
+            [] => "Nothing was written: no account was added, nothing reserved, nothing signed, \
+                   and the store is unchanged."
+                .to_string(),
+            indices => format!(
+                "No account was added, nothing reserved and nothing signed. One write was made: \
+                 the node resolved account(s){}, which `add` stored as new on this install, so \
+                 the chain has shown them and their awaiting-balance marks were cleared. Each is \
+                 an ordinary account from now on.",
+                super::wrapped_indices(indices)
+            ),
+        }
     ));
     Report::ok(out)
 }

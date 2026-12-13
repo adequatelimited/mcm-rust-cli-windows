@@ -5,10 +5,11 @@
 //! before either can be used to spend (invariant I4).
 //!
 //! [`Wallet::open`] is the only constructor and it reconciles every account,
-//! so a `Wallet` holds a partition: the accounts the chain confirmed and the
-//! accounts it could not explain. Every spend path is a method on it, and each
-//! refuses an account from the second set. A store in which nothing
-//! reconciled is refused outright.
+//! so a `Wallet` holds a partition in three parts: the accounts the chain
+//! confirmed, the accounts it is **awaiting balance** for, and the accounts it
+//! could not explain. Every spend path is a method on it, and each refuses an
+//! account from either of the last two sets. A store in which every account
+//! is unexplained is refused outright.
 //!
 //! The property is per account, because key reuse is a property of one key
 //! stream. An account reconciles when the node reports exactly the address
@@ -32,20 +33,64 @@
 //!
 //! # What the constructor refuses
 //!
-//! An unreachable chain, a divergent account, a tag the ledger does not hold,
-//! and a derived account with no master seed. [`StartupRefusal`] reports every
-//! failing account, not only the first.
+//! An unreachable chain, a divergent account, and a derived account with no
+//! master seed. [`StartupRefusal`] reports every failing account, not only
+//! the first.
 //!
-//! A freshly added, never-funded account therefore blocks startup until it is
-//! funded or removed. The Mesh answers *account not found* for a never-funded
-//! tag, an emptied tag and a failed lookup alike, so that answer cannot
-//! separate *never funded* from *emptied*, *lookup failed*, *wrong chain* or
-//! *wrong seed*. The wallet fails closed, and the refusal names every reading.
+//! # Awaiting balance
+//!
+//! The Mesh answers *account not found* for a never-funded tag, a tag at
+//! zero balance, a failed lookup, a node serving another chain and a seed
+//! that is not the one that made the account, and does not say which
+//! (`recon`'s module doc, fact 3). So that answer alone never makes an
+//! account calm: for an account the store does not mark, it is the
+//! `TagUnresolved` divergence, with its report, exactly as for any account.
+//!
+//! Only an account the CLI's `add` stored as new on this install can be
+//! **awaiting balance**. `add` writes the record and the account's tag in
+//! the store's awaiting-balance mark (a reserved wallet-metadata entry) in
+//! one commit; `create`, `restore`, `import` and every other writer leave the
+//! mark alone. At open an account is partitioned as awaiting only when all
+//! three hold: the mark names it; its record is still at key position 0 with
+//! neither an open spend reservation nor a retained settled block; and the
+//! chain answered *account not found* for it. It is listed without a
+//! balance, refused for every acting operation with the named refusal "this
+//! account is awaiting balance", and never blocks startup; reading is
+//! permitted, because the displayed address is how the account gets funded.
+//!
+//! The mark lasts until the chain first shows the account: any answer that
+//! carries a ledger entry for the tag, in sync or not. The open that sees it
+//! clears the mark in one commit before it returns, refused or not, and the
+//! account is an ordinary one from then on; a later *account not found* is
+//! the divergence again. That commit is the only write an open makes, and a
+//! failed one poisons the store and refuses the open. An unreachable node
+//! shows nothing and clears nothing. A cancelled open writes nothing, so a
+//! mark the chain showed during it stays until an open completes — as it
+//! does after a crash between the chain's answer and the clearing commit:
+//! the next open that hears the chain show the account clears the mark, and
+//! one that hears *account not found* first still holds the account as
+//! awaiting, because the sighting was never recorded.
+//!
+//! What awaiting establishes is narrow: the account was stored as new on
+//! this install and the chain has not shown it since. If the seed was used
+//! on another install, this store cannot tell; if the chain first shows the
+//! tag at a position other than zero, the divergence report and its recovery
+//! path apply unchanged.
+//!
+//! That a first sighting at position 0 means key 0 has not signed rests on
+//! two things the wallet cannot check: the ledger keeps an emptied tag's
+//! entry at its next key (`recon`'s ledger fact 1), and the node reports
+//! truthfully the ledger of the chain the store is used against. No request
+//! names a chain the Mesh's deployments tell apart, so on a ledger that
+//! dropped emptied tags, from a dishonest node, or from a node on another
+//! chain, a tag spent from key 0 can show at key 0 again, and the account's
+//! next spend would sign with key 0 a second time. A store is used against
+//! one chain only.
 
 use core::fmt;
 
 use crate::account::{AdvanceReceipt, WotsIndex};
-use crate::addr::Tag;
+use crate::addr::{Address, Tag};
 use crate::consts::SEED_LEN;
 use crate::error::{Error, Result};
 use crate::keystore::{KeyAccess, Keystore, Medium, SpendAddresses};
@@ -59,6 +104,26 @@ pub use crate::recon::OperatorAcknowledgement;
 use crate::secret::Secret;
 use crate::tx::wire::Destination;
 
+/// An account the wallet's partition holds as awaiting balance: the tag, and
+/// the address the account presents at key position 0, the one to fund.
+///
+/// Decided at [`Wallet::open`]: `add` stored the account as new and the
+/// store's awaiting-balance mark still names it, its record is at key
+/// position 0 with no reservation and no retained settle, and the chain
+/// answered *account not found* for it (module doc, "Awaiting balance").
+/// Every acting operation on it is refused with [`Error::AwaitingBalance`];
+/// reading is permitted, because the address below is how the account gets
+/// funded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AwaitingBalance {
+    /// The account's tag.
+    pub tag: Tag,
+    /// The address the account presents at key position 0, derived from the
+    /// store's own key material. Funds sent here are what the next
+    /// reconciliation explains.
+    pub address: Address,
+}
+
 /// Why the wallet would not start: every account that failed, in tag order.
 ///
 /// `Display` renders each one's full report. Not an [`Error`] variant,
@@ -66,7 +131,11 @@ use crate::tx::wire::Destination;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartupRefusal {
     /// Every account that could not be reconciled. Non-empty by construction:
-    /// [`Wallet::open`] returns `Ok` when this would be empty.
+    /// [`Wallet::open`] returns `Ok` unless every account is in here, or the
+    /// commit clearing an awaiting-balance mark failed, in which case each
+    /// account the chain showed is here with that failure as its report
+    /// ([`Divergence::CannotReconcile`] carrying
+    /// [`Error::AwaitingMarkNotCleared`]).
     pub diverged: Vec<Divergence>,
     /// How many accounts the store held.
     pub accounts: usize,
@@ -101,7 +170,9 @@ impl fmt::Display for StartupRefusal {
 ///
 /// Returning the store lets a caller retry the open (for example after a
 /// transient lookup failure) without unlocking the store again. The store is
-/// still unreconciled; opening it again runs the same reconciliation.
+/// still unreconciled; opening it again runs the same reconciliation. A store
+/// handed back after the commit clearing an awaiting-balance mark failed is
+/// poisoned, and only a reopen from disk proceeds.
 pub struct Refused<M: Medium, T: Transport> {
     /// Why the wallet would not start, exactly as [`Wallet::open`] reports it.
     pub refusal: StartupRefusal,
@@ -164,21 +235,26 @@ pub enum Settlement {
     NothingPending { index: WotsIndex },
 }
 
-/// A keystore and a chain client, with every account reconciled or recorded as
-/// diverged (see the module documentation).
+/// A keystore and a chain client, with every account reconciled, awaiting
+/// balance, or recorded as diverged (see the module documentation).
 ///
 /// A reconciled account is one the node reported at exactly the address this
-/// store derives at the stored position; a diverged account is one whose
-/// state this wallet cannot explain. Only reconciled accounts can act; every
-/// method that would act on a diverged one refuses.
+/// store derives at the stored position; an awaiting account is one `add`
+/// stored as new, still marked and at key position 0, that the chain
+/// answered *not found* for; a diverged account is one whose state this
+/// wallet cannot explain. Only reconciled accounts can act; every method that
+/// would act on a diverged or awaiting one refuses.
 #[must_use]
 pub struct Wallet<M: Medium, T: Transport> {
     store: Keystore<M>,
     client: MeshClient<T>,
     accounts: Vec<(Tag, AccountStatus)>,
+    /// Accounts awaiting balance: marked by `add`, at key position 0 with no
+    /// reservation and no retained settle, and answered *not found* at open.
+    awaiting: Vec<AwaitingBalance>,
     /// Every account reconciliation could not explain, in tag order. Never
     /// every account, because [`Wallet::open`] refuses a store in which
-    /// nothing reconciled.
+    /// nothing reconciled and none is awaiting balance.
     diverged: Vec<Divergence>,
 }
 
@@ -191,10 +267,16 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
     /// [`KeyAccess::StoredRoot`]. A derived account with no master is a
     /// divergence, not a skip.
     ///
+    /// The open writes to the store only to clear the awaiting-balance mark
+    /// of an account the chain has now shown, in one commit before it
+    /// returns (module doc, "Awaiting balance"); a store with no mark is
+    /// never written.
+    ///
     /// # Errors
     ///
-    /// [`StartupRefusal`] when no account reconciled, or the store's tags
-    /// cannot be read.
+    /// [`StartupRefusal`] when every account is unexplained — none reconciled
+    /// and none awaiting balance — when the store's tags cannot be read, and
+    /// when the commit clearing a mark failed, which also poisons the store.
     #[allow(clippy::result_large_err)]
     pub fn open(
         store: Keystore<M>,
@@ -221,8 +303,10 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
     /// each account and once per position of each diagnostic walk.
     ///
     /// A cancel returns [`Unfinished::Cancelled`], never a refusal, because a
-    /// diagnostic walk cut short would produce an incomplete report. Opening
-    /// writes nothing. The store and the client are dropped on failure;
+    /// diagnostic walk cut short would produce an incomplete report. A
+    /// cancelled open writes nothing, not even an awaiting-balance mark the
+    /// chain has shown before the cancel; the next open that completes
+    /// clears it. The store and the client are dropped on failure;
     /// [`Wallet::open_or_return_with`] hands them back.
     #[allow(clippy::result_large_err)]
     pub fn open_with(
@@ -285,7 +369,7 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
     /// failure returns the store and the client with it.
     #[allow(clippy::result_large_err)]
     fn open_asking<E: From<StartupRefusal>>(
-        store: Keystore<M>,
+        mut store: Keystore<M>,
         client: MeshClient<T>,
         master: Option<&Secret<SEED_LEN>>,
         cancel: &Cancel<'_>,
@@ -306,7 +390,15 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
             }
         };
         let accounts = tags.len();
+        // The accounts `add` stored as new and no command has seen the chain
+        // show since. A mark that cannot be read names none, so every
+        // account then partitions as it would in a store with no mark.
+        let marked = store.awaiting_marks().unwrap_or_default();
+        // The marked accounts the chain shows at this open, whose marks are
+        // cleared before it returns.
+        let mut shown: Vec<Tag> = Vec::new();
         let mut ok: Vec<(Tag, AccountStatus)> = Vec::new();
+        let mut awaiting: Vec<AwaitingBalance> = Vec::new();
         let mut diverged: Vec<Divergence> = Vec::new();
         for (n, tag) in tags.into_iter().enumerate() {
             if cancel.stop() {
@@ -335,12 +427,35 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
                         recon::reconcile_account_with(&store, &client, &tag, &access, &ScanScope::DIAGNOSTIC, cancel)
                     });
                     match reconciled {
-                        Ok(status) => ok.push((tag, status)),
+                        Ok(status) => {
+                            if marked.contains(&tag) {
+                                shown.push(tag);
+                            }
+                            ok.push((tag, status));
+                        }
+                        // The chain explicitly answered *account not found*.
+                        // For an account `add` stored as new, still marked
+                        // and still at key position 0 with no reservation
+                        // and no retained settle, the account is awaiting
+                        // balance rather than refused (module doc, "Awaiting
+                        // balance"). Every other account keeps the
+                        // divergence and its report: an unmarked one,
+                        // whatever its shape, and a marked one with history
+                        // here the chain does not show.
+                        Err(d @ Divergence::TagUnresolved { .. }) => {
+                            match recon::awaiting_balance_candidate(&store, &tag, &access) {
+                                Some(address) => awaiting.push(AwaitingBalance { tag, address }),
+                                None => diverged.push(d),
+                            }
+                        }
                         Err(d) => {
                             if d.stopped_by_cancel() {
                                 if let Err(why) = cancelled() {
                                     return Err((why, store, client));
                                 }
+                            }
+                            if marked.contains(&tag) && d.chain_showed_the_tag() {
+                                shown.push(tag);
                             }
                             diverged.push(d);
                         }
@@ -348,16 +463,35 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
                 }
             }
         }
+        // A marked account the chain has now shown is an ordinary account
+        // from here on: its mark is cleared in one commit before the open
+        // returns, refused or not, so no later answer of *account not found*
+        // can make it awaiting again. A failed commit poisons the store, and
+        // the open refuses with the failure as each shown account's report.
+        if !shown.is_empty() {
+            if let Err(cause) = store.clear_awaiting(&shown) {
+                diverged.retain(|d| !shown.contains(&d.tag()));
+                diverged.extend(shown.iter().map(|&tag| Divergence::CannotReconcile {
+                    tag,
+                    cause: cause.clone(),
+                }));
+                diverged.sort_by_key(Divergence::tag);
+                return Err((StartupRefusal { diverged, accounts }.into(), store, client));
+            }
+        }
         // Refuse only when no account is operable. Reconciled accounts stay
-        // usable alongside diverged ones, since key reuse is per account. An
-        // empty store opens.
-        if ok.is_empty() && !diverged.is_empty() {
+        // usable alongside diverged ones, since key reuse is per account.
+        // Awaiting accounts never block startup: they are accounts `add`
+        // stored as new that the chain has not shown yet, not unexplained
+        // states. An empty store opens.
+        if ok.is_empty() && awaiting.is_empty() && !diverged.is_empty() {
             return Err((StartupRefusal { diverged, accounts }.into(), store, client));
         }
         Ok(Wallet {
             store,
             client,
             accounts: ok,
+            awaiting,
             diverged,
         })
     }
@@ -369,6 +503,24 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
     #[must_use]
     pub fn diverged(&self) -> &[Divergence] {
         &self.diverged
+    }
+
+    /// Every account this wallet is awaiting balance for, in tag order.
+    ///
+    /// These are the accounts `add` stored as new on this install that the
+    /// chain had not shown at open. They are listed without a balance and
+    /// refused for every acting operation; the address each one carries is
+    /// what an operator funds.
+    #[must_use]
+    pub fn awaiting_balance(&self) -> &[AwaitingBalance] {
+        &self.awaiting
+    }
+
+    /// Whether this account is awaiting balance, as the open-time partition
+    /// found it.
+    #[must_use]
+    pub fn is_awaiting_balance(&self, tag: &Tag) -> bool {
+        self.awaiting.iter().any(|a| a.tag == *tag)
     }
 
     /// This account's divergence, if it has one.
@@ -389,6 +541,30 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
                 what: divergence_kind(d),
             }),
         }
+    }
+
+    /// Refuse when `tag` is awaiting balance, for the operations that must
+    /// admit a diverged account and so cannot use
+    /// [`Self::require_operable`]: settling, which acts on a reservation an
+    /// awaiting account does not have, and acknowledged advance, which
+    /// exists to act on a divergence an awaiting account does not have
+    /// either. The named refusal is the whole of the gate.
+    fn require_not_awaiting(&self, tag: &Tag) -> Result<()> {
+        if self.is_awaiting_balance(tag) {
+            return Err(Error::AwaitingBalance);
+        }
+        Ok(())
+    }
+
+    /// Refuse when `tag` is an account no operation may act on: one this
+    /// wallet could not explain, or one still awaiting balance.
+    ///
+    /// Every acting operation passes through this. It reads the partition
+    /// made at open rather than asking the chain again, so an account that
+    /// diverged or was awaiting at open stays so for this wallet's life.
+    fn require_operable(&self, tag: &Tag) -> Result<()> {
+        self.require_not_awaiting(tag)?;
+        self.require_reconciled(tag)
     }
 
     /// Which access an account's kind needs, as decided by
@@ -424,6 +600,10 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
     /// Reconcile one account again now, with the default diagnostic scope,
     /// and report the result without refusing. For long-running callers that
     /// need to detect a divergence that appears after open.
+    ///
+    /// It writes nothing: the partition is the one made at open, so an
+    /// awaiting account the chain shows here stays awaiting, and keeps its
+    /// mark, until the next open clears it.
     #[allow(clippy::result_large_err)]
     pub fn status(
         &self,
@@ -451,9 +631,12 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
     /// # Errors
     ///
     /// Refuses an account this wallet could not reconcile, because its stored
-    /// position was not confirmed by the chain.
+    /// position was not confirmed by the chain, and an account still awaiting
+    /// balance. Reading an awaiting account's address is
+    /// [`Wallet::status`]'s or the store's own [`Keystore::address_at`]'s
+    /// work.
     pub fn spend_addresses(&self, tag: &Tag, access: &KeyAccess<'_>) -> Result<SpendAddresses> {
-        self.require_reconciled(tag)?;
+        self.require_operable(tag)?;
         self.store.spend_addresses(tag, access)
     }
 
@@ -468,7 +651,7 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
         fee_total: u64,
         blk_to_live: u64,
     ) -> Result<SpendPlan> {
-        self.require_reconciled(tag)?;
+        self.require_operable(tag)?;
         let addresses = self.store.spend_addresses(tag, access)?;
         let entry = self.client.resolve_tag(tag)?;
         SpendPlan::new(&addresses, &entry, dsts, fee_total, blk_to_live)
@@ -490,7 +673,7 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
         fee_total: u64,
         blk_to_live: u64,
     ) -> Result<SpendPlan> {
-        self.require_reconciled(tag)?;
+        self.require_operable(tag)?;
         let addresses = self.store.spend_addresses(tag, access)?;
         let entry = self.client.resolve_tag(tag)?;
         SpendPlan::validator(&addresses, &entry, op, fee_total, blk_to_live)
@@ -514,7 +697,7 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
         fee_total: u64,
         blk_to_live: u64,
     ) -> Result<SpendPlan> {
-        self.require_reconciled(tag)?;
+        self.require_operable(tag)?;
         let addresses = self.store.spend_addresses(tag, access)?;
         let entry = self.client.resolve_tag(tag)?;
         SpendPlan::dust_proof(&addresses, &entry, op, fee_total, blk_to_live)
@@ -542,7 +725,7 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
     ) -> Result<SignedTransaction> {
         let tag = plan.tag();
         // Covers plans not built through `plan`.
-        self.require_reconciled(&tag)?;
+        self.require_operable(&tag)?;
         // A plan may be stale (kept across a settle) or built from another
         // store's addresses. Check key access and both addresses before
         // persisting anything irreversible.
@@ -596,9 +779,13 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
     /// open reports an index mismatch. Settling late would freeze the account,
     /// because `persist_advance` refuses while a reservation is unresolved.
     pub fn settle_if_landed(&mut self, tag: &Tag, access: &KeyAccess<'_>) -> Result<Settlement> {
-        // Not gated on the partition: this reconciles the account afresh and
-        // refuses on what it finds. An account that was absent at open and
-        // has since been paid can settle without reopening the wallet.
+        // Gated on the awaiting partition, which no other operation here
+        // skips: an awaiting account holds no reservation, so there is
+        // nothing to settle and the named refusal says why. A diverged
+        // account is not gated: the reconciliation below refuses on what it
+        // finds, and an account that was absent at open and has since been
+        // paid can settle without reopening the wallet.
+        self.require_not_awaiting(tag)?;
         match recon::reconcile_account(&self.store, &self.client, tag, access) {
             Ok(AccountStatus::SpendLanded {
                 spent_index,
@@ -648,7 +835,7 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
         blk_to_live: u64,
         source: &dyn crate::entitlement::EntitlementSource,
     ) -> Result<(SpendPlan, crate::entitlement::Entitlement)> {
-        self.require_reconciled(tag)?;
+        self.require_operable(tag)?;
         let entitlement = source.entitlement(tag)?;
         if amount > entitlement.amount {
             return Err(Error::ClaimExceedsEntitlement {
@@ -689,7 +876,7 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
         fee_total: u64,
         blk_to_live: u64,
     ) -> Result<SignedTransaction> {
-        self.require_reconciled(tag)?;
+        self.require_operable(tag)?;
         let view = self.store.view(tag)?.ok_or(Error::NoSuchAccount)?;
         let pending = view.pending.ok_or(Error::NothingPending)?;
         // The addresses the reserved spend was built for. `address_at` does
@@ -774,10 +961,14 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
         scope: &ScanScope,
         cancel: &Cancel<'_>,
     ) -> Result<AdvanceReceipt> {
-        // Not gated on the partition: this exists to act on a diverged
-        // account, and `recon` re-derives and re-compares before it writes.
-        // The partition is not updated; the account stays diverged until the
-        // wallet is reopened.
+        // Gated on the awaiting partition: an awaiting account has no
+        // divergence to acknowledge, and the acknowledgement check alone
+        // would refuse it with a report about a mismatch it does not have.
+        // Not gated further: this exists to act on a diverged account, and
+        // `recon` re-derives and re-compares before it writes. The partition
+        // is not updated; the account stays diverged until the wallet is
+        // reopened.
+        self.require_not_awaiting(tag)?;
         recon::advance_after_operator_review(
             &mut self.store,
             &self.client,
@@ -787,6 +978,44 @@ impl<M: Medium, T: Transport> Wallet<M, T> {
             scope,
             cancel,
         )
+    }
+
+    /// Store one value in the wallet-scoped metadata, encrypted inside the
+    /// keystore image, as one ordinary commit.
+    ///
+    /// A mirror of [`Keystore::set_wallet_meta`], and a one-line delegation
+    /// to it. The mirror exists because a live session owns the keystore by
+    /// value: without it, every metadata edit would cost take-store plus a
+    /// full re-reconciliation of every account over the network. It touches
+    /// no reconciled session state, so a mid-session write cannot desync the
+    /// accounts view. The first name stored makes the store format version
+    /// 5, as that method describes, and a name beginning
+    /// [`crate::keystore::RESERVED_META_PREFIX`] is refused as it is there.
+    ///
+    /// The write is an ordinary commit, so a failed one poisons the store
+    /// this wallet holds, as a failed spend's commit does: every later call
+    /// that reads or writes the store, settling and re-signing included,
+    /// returns [`crate::Error::Poisoned`]. Nothing is lost, and the remedy
+    /// is to drop the wallet and open the store again, never to retry.
+    pub fn set_wallet_meta(&mut self, name: &str, value: &[u8]) -> Result<crate::keystore::Durable> {
+        self.store.set_wallet_meta(name, value)
+    }
+
+    /// Remove one name from the wallet-scoped metadata, as one ordinary
+    /// commit. Removing an absent but rule-conforming name succeeds and does
+    /// nothing; removing the last name makes the store version 4. A
+    /// mirror of [`Keystore::remove_wallet_meta`], refusing what it refuses,
+    /// a reserved name included; touches no reconciled session state. A
+    /// failed commit poisons the store as [`Wallet::set_wallet_meta`]'s does.
+    pub fn remove_wallet_meta(&mut self, name: &str) -> Result<()> {
+        self.store.remove_wallet_meta(name)
+    }
+
+    /// The value stored under one wallet-metadata name, if any. A mirror of
+    /// [`Keystore::wallet_meta_value`]; rendering and editing use one access
+    /// path through the open session.
+    pub fn wallet_meta_value(&self, name: &str) -> Result<Option<&[u8]>> {
+        self.store.wallet_meta_value(name)
     }
 
     /// Split the wallet into its store and client. The returned keystore is
@@ -813,6 +1042,7 @@ impl<M: Medium, T: Transport> fmt::Debug for Wallet<M, T> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Wallet")
             .field("accounts", &self.accounts.len())
+            .field("awaiting", &self.awaiting.len())
             .finish_non_exhaustive()
     }
 }

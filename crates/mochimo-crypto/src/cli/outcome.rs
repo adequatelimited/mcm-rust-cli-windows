@@ -18,7 +18,7 @@ use crate::mesh::{codec, ChainTip, TxId};
 use crate::tx::wire::Destination;
 use crate::addr::{Address, Tag};
 use crate::recon::{AccountStatus, Divergence, RestoreFailure, RestoredAccount};
-use crate::wallet::{Settlement, StartupRefusal};
+use crate::wallet::{AwaitingBalance, Settlement, StartupRefusal};
 use crate::Error;
 
 use super::address::Held;
@@ -33,16 +33,50 @@ pub struct AccountLine {
     pub status: AccountStatus,
 }
 
-/// What the store said about its own format version: `Some(from)` when this
-/// invocation rewrote an older version in place.
+/// What the store said about its own format version: `Some` when this
+/// invocation rewrote the store in a higher version than the one it found.
 ///
-/// A version-3 store is re-sealed as version 4 by its first commit, after
-/// which older builds can no longer read it, so the command that made the
-/// change reports it. `None` for every store that was not rewritten under
-/// this handle, including any store opened only by a read-only command.
+/// A commit seals version 4, or version 5 while the store holds wallet
+/// metadata, so a version-3 store's first commit raises its version, and so
+/// does storing the first name in a version-4 one. A build that reads the
+/// old version and not the new one can no longer open the store after that,
+/// so the command that made the change reports it. `None` for every store
+/// whose version this handle did not raise: a store opened only by a
+/// read-only command, a commit that wrote the version it found, and a commit
+/// that wrote a lower one (the last name removed), which every build that
+/// opened the store before still opens.
 ///
 /// Read while the store is open, since the renderer does not hold it.
-pub type Upgraded = Option<u16>;
+pub type Upgraded = Option<Upgrade>;
+
+/// A store's format version raised by one invocation: the version it had
+/// when the invocation opened it, and the higher version the invocation
+/// wrote (`Keystore::upgraded_from` and `Keystore::format_version`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Upgrade {
+    pub from: u16,
+    pub to: u16,
+}
+
+/// What a command that cleared an awaiting-balance mark says about the
+/// store's format version: `Some` when that clearing took the last wallet
+/// metadata out of the store, so the command left it at a lower version
+/// than the one it found, which builds that read only the lower one open
+/// again. `None` when the command cleared nothing, and when another
+/// metadata entry keeps the version where it was.
+///
+/// Read while the store is open, as [`Upgraded`] is.
+pub type Lowered = Option<Lowering>;
+
+/// A store's format version lowered by one invocation's clearing of the
+/// awaiting-balance mark: the version the store had when the invocation
+/// opened it, and the lower version it wrote
+/// (`Keystore::format_version`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Lowering {
+    pub from: u16,
+    pub to: u16,
+}
 
 /// A spend that was signed and written to the socket, and what the socket
 /// said.
@@ -223,8 +257,12 @@ pub struct MempoolRow {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
     // ---- the store, read ------------------------------------------------
-    /// Every account and what reconciliation made of it.
-    Balance { accounts: Vec<AccountLine> },
+    /// Every account and what reconciliation made of it, and every account
+    /// stored before it is funded.
+    Balance {
+        accounts: Vec<AccountLine>,
+        awaiting: Vec<AwaitingBalance>,
+    },
     /// Every account the store holds, from records alone.
     Accounts { held: Vec<Held> },
     /// One stored account's destination and current ledger address.
@@ -241,14 +279,28 @@ pub enum Outcome {
     },
 
     // ---- the store, written ---------------------------------------------
+    /// `add` stored an account as new, before it is funded, with its
+    /// awaiting-balance mark. `upgraded` is the version the mark raised the
+    /// store to, when it was the store's first wallet metadata, and
+    /// `defaulted` says the index was the default (the highest stored one
+    /// plus one) rather than named.
+    Added {
+        added: super::add::Added,
+        upgraded: Upgraded,
+        defaulted: bool,
+    },
     /// `restore` found the index on the chain.
     Restored {
         account: u32,
         found: RestoredAccount,
-        /// `Some(stored)` when the store already held the tag at `stored` and
-        /// nothing was written.
+        /// `Some(stored)` when the store already held the tag at `stored`:
+        /// the account was neither added nor moved.
         held_at: Option<WotsIndex>,
+        /// Whether the held account's awaiting-balance mark was cleared,
+        /// because the chain showed it.
+        cleared: bool,
         upgraded: Upgraded,
+        lowered: Lowered,
     },
     /// `settle` asked the chain what became of a reservation.
     Settled {
@@ -288,23 +340,52 @@ pub enum Outcome {
 
     // ---- one account, and the whole store, reconciled now ---------------
     /// `status` compared one account against the chain and got an answer.
-    Status { tag: Tag, status: AccountStatus },
+    /// `cleared` says the answer cleared the account's awaiting-balance mark,
+    /// and `lowered` says the clearing lowered the store's version.
+    Status {
+        tag: Tag,
+        status: AccountStatus,
+        cleared: bool,
+        lowered: Lowered,
+    },
+    /// `status` on an account awaiting balance: `add` stored it as new, it
+    /// is still marked and at key position 0, and the chain's fresh answer is
+    /// "account not found". The position-0 address is how the account gets
+    /// funded.
+    StatusAwaiting { tag: Tag, address: Address },
     /// `status` found a divergence. This answers the question rather than
     /// refusing the command, so it exits 0 with the same report a refusal
-    /// prints.
-    StatusDiverged { tag: Tag, divergence: Box<Divergence> },
+    /// prints. `cleared` says the chain's answer cleared the account's
+    /// awaiting-balance mark, and `lowered` says the clearing lowered the
+    /// store's version.
+    StatusDiverged {
+        tag: Tag,
+        divergence: Box<Divergence>,
+        cleared: bool,
+        lowered: Lowered,
+    },
     /// `status` could not ask the question at all.
     StatusRefused { divergence: Box<Divergence> },
     /// `reconcile` reported the store and acted, or declined to. `to` is the
-    /// index named with `--advance-to` or `--rollback-to`.
+    /// index named with `--advance-to` or `--rollback-to`; `lowered` says the
+    /// review's clearing of awaiting-balance marks lowered the store's
+    /// version.
     Reconciled {
         tag: Tag,
         to: u32,
         reviewed: Reviewed,
         upgraded: Upgraded,
+        lowered: Lowered,
     },
     /// `discover` asked the node about a range of derived indices.
-    Discovered { sweep: Sweep },
+    /// `cleared` names the held accounts, by index, whose awaiting-balance
+    /// mark was cleared because the node resolved them, and `lowered` says
+    /// that clearing lowered the store's version.
+    Discovered {
+        sweep: Sweep,
+        cleared: Vec<u32>,
+        lowered: Lowered,
+    },
     /// `discover` on a store with no master to derive from.
     DiscoverNeedsMaster,
     /// `discover` stopped part-way. No extent is reported for indices it never
@@ -430,9 +511,12 @@ pub enum Outcome {
     // ---- the validator cold-key verbs ---------------------------------
     /// A validator transaction was reserved, signed and written. `entitlement`
     /// is the figure a claim was compared with, and `None` for the other two.
+    /// `upgraded` is the version the reservation's commit raised the store
+    /// to, when it raised it.
     ValidatorSent {
         shipped: ValidatorShipped,
         entitlement: Option<crate::entitlement::Entitlement>,
+        upgraded: Upgraded,
     },
     /// `--resign` reproduced the reserved validator transaction and wrote it.
     ValidatorResigned { shipped: ValidatorShipped },
@@ -445,6 +529,10 @@ pub enum Outcome {
         account: u32,
         found: RestoredAccount,
         held_at: Option<WotsIndex>,
+        /// Whether the held account's awaiting-balance mark was cleared.
+        cleared: bool,
+        upgraded: Upgraded,
+        lowered: Lowered,
     },
     /// `import` could not place the account.
     ImportRefused { account: u32, failure: RestoreFailure },
@@ -455,6 +543,10 @@ pub enum Outcome {
         recorded: WotsIndex,
         found: RestoredAccount,
         held_at: Option<WotsIndex>,
+        /// Whether the held account's awaiting-balance mark was cleared.
+        cleared: bool,
+        upgraded: Upgraded,
+        lowered: Lowered,
     },
     /// `import --extension-export` could not decrypt, verify or place it.
     ExtensionImportRefused { tag: Tag, failure: RestoreFailure },
@@ -467,10 +559,13 @@ pub enum Outcome {
 
     // ---- the v4.1 staking verbs ---------------------------------------
     /// A dust-proof transaction was reserved, signed and written, or with
-    /// `--resign` reproduced and written.
+    /// `--resign` reproduced and written. `upgraded` is the version the
+    /// reservation's commit raised the store to, when it raised it; a
+    /// reproduction commits nothing.
     StakingSent {
         shipped: StakingShipped,
         context: StakingContext,
+        upgraded: Upgraded,
     },
     /// A staking verb signed nothing, for the reason given.
     StakingRefused { tag: Tag, refusal: StakingRefusal },

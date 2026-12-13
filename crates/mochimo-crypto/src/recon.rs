@@ -640,6 +640,19 @@ impl Divergence {
         }
     }
 
+    /// Whether the node answered with a ledger entry for this account's tag:
+    /// an index mismatch or an unexplained reservation, each of which names
+    /// the address the chain holds. Every other divergence is a tag the node
+    /// did not resolve, a node that gave no answer, or a comparison that did
+    /// not run. A reconciled account was shown by the chain too; with this,
+    /// that is what clears an awaiting-balance mark.
+    pub(crate) fn chain_showed_the_tag(&self) -> bool {
+        matches!(
+            self,
+            Divergence::IndexMismatch { .. } | Divergence::ReservationUnexplained { .. }
+        )
+    }
+
     /// Whether this report's diagnostic walk was ended by a [`Cancel`]. Such a
     /// report is incomplete, so operations returning [`Unfinished`] answer it
     /// as `Cancelled`.
@@ -855,6 +868,12 @@ impl fmt::Display for Divergence {
                  remove the account from this store.",
                 hex20(tag),
             ),
+            // The comparison ran and the chain showed the account; what
+            // failed is the write that records it, so the report says that.
+            Divergence::CannotReconcile {
+                tag,
+                cause: cause @ Error::AwaitingMarkNotCleared { .. },
+            } => write!(f, "account {}: {cause}.", hex20(tag)),
             Divergence::CannotReconcile { tag, cause } => write!(
                 f,
                 "account {}: reconciliation failed before it could compare anything ({cause}).\n  \
@@ -1108,7 +1127,8 @@ impl fmt::Display for RestoreFailure {
                  index to restore -- fund it, then restore it; an account that has spent to zero \
                  cannot be located through this endpoint until it is paid again; if it should \
                  have funds, check the node URL and the seed. Do NOT put this account in a store \
-                 at index 0 on the strength of this answer: an account that has spent is not at 0, \
+                 at index 0 on the strength of this answer -- with `add --account N` or any other \
+                 way -- unless it was never used anywhere: an account that has spent is not at 0, \
                  and a restored wallet placed at a used index re-signs with keys the original \
                  already used.",
                 hex20(tag),
@@ -1144,6 +1164,12 @@ impl fmt::Display for RestoreFailure {
                  no index is assumed.",
                 hex20(tag),
             ),
+            // The account was held and not written; what failed is the
+            // commit clearing its awaiting-balance mark.
+            RestoreFailure::CannotStore {
+                tag,
+                cause: cause @ Error::AwaitingMarkNotCleared { .. },
+            } => write!(f, "restore of account {}: {cause}.", hex20(tag)),
             RestoreFailure::CannotStore { tag, cause } => write!(
                 f,
                 "restore of account {}: the chain named its index but the store refused the \
@@ -1290,6 +1316,46 @@ pub fn restore_sdk_account_index_with<T: Transport>(
             address: entry.address,
             scanned: scope.ceiling,
         }),
+    }
+}
+
+/// The address an account the wallet may hold as awaiting balance presents
+/// at key position 0, or `None` when the account does not qualify.
+///
+/// It qualifies only when `add` stored it as new on this install and no
+/// command has seen the chain show it since — the store's awaiting-balance
+/// mark names its tag — and its record is still in the shape `add` wrote:
+/// stored key position 0, no open spend reservation, no retained settled
+/// block. The chain's answer — the *account not found* the caller already
+/// holds as [`Divergence::TagUnresolved`] — is the third condition. An
+/// unmarked account, whatever its shape, keeps the divergence and its
+/// report, and so does an account whose mark or record cannot be read or
+/// whose address cannot be derived: nothing that cannot be established is
+/// calmed down about.
+///
+/// For a record this library writes, position 0 implies the other two
+/// shape conditions: a reservation moves the stored position past the key it
+/// reserves, a settle is retained only after one, and a move back to
+/// position 0 refuses an open reservation and clears a retained settle. They
+/// are checked as defence in depth, for a record another writer made.
+///
+/// The wallet's constructor, `status` and the acknowledged recovery path all
+/// call this, so the awaiting-balance partition is inferred from one
+/// predicate wherever it is inferred at all.
+pub(crate) fn awaiting_balance_candidate<M: Medium>(
+    store: &Keystore<M>,
+    tag: &Tag,
+    access: &KeyAccess<'_>,
+) -> Option<Address> {
+    if !store.awaiting_marks().is_ok_and(|marks| marks.contains(tag)) {
+        return None;
+    }
+    let view = store.view(tag).ok().flatten()?;
+    let at_zero = view.wots_index == WotsIndex::ZERO;
+    if at_zero && view.pending.is_none() && view.settled.is_none() {
+        store.address_at(tag, WotsIndex::ZERO, access).ok()
+    } else {
+        None
     }
 }
 
@@ -1475,13 +1541,16 @@ pub fn advance_after_operator_review<M: Medium, T: Transport>(
     scope: &ScanScope,
     cancel: &Cancel<'_>,
 ) -> Result<AdvanceReceipt> {
-    // No extra check between the re-check and the write.
-    guarded::advance_after_operator_review(store, client, tag, access, ack, scope, cancel, || Ok(()))
+    // No extra step between the re-check and the write.
+    guarded::advance_after_operator_review(store, client, tag, access, ack, scope, cancel, |_| Ok(()))
 }
 
-/// The acknowledged advance and rollback with a `before_write` check run
+/// The acknowledged advance and rollback with a `before_write` step run
 /// after the re-check matches and before the write, used by cancellable
-/// operations. An `Err` from `before_write` is returned with nothing written.
+/// operations. The step is given the store, so it can make a commit of its
+/// own ahead of the write: `reconcile` checks its cancel there, then clears
+/// the awaiting-balance marks of the accounts the chain showed. An `Err`
+/// from the step is returned and the write is not made.
 ///
 /// A separate module so the calls keep the names the CLI containment scan
 /// permits only in `cli/reconcile.rs`.
@@ -1493,7 +1562,7 @@ pub(crate) mod guarded {
     use crate::keystore::{KeyAccess, Keystore, Medium};
     use crate::mesh::{MeshClient, Transport};
 
-    /// The advance's seven arguments plus the check run before the write.
+    /// The advance's seven arguments plus the step run before the write.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn advance_after_operator_review<M: Medium, T: Transport>(
         store: &mut Keystore<M>,
@@ -1503,7 +1572,7 @@ pub(crate) mod guarded {
         ack: OperatorAcknowledgement,
         scope: &ScanScope,
         cancel: &Cancel<'_>,
-        before_write: impl FnOnce() -> Result<()>,
+        before_write: impl FnOnce(&mut Keystore<M>) -> Result<()>,
     ) -> Result<AdvanceReceipt> {
         if ack.tag != *tag {
             return Err(Error::AcknowledgementDoesNotMatch);
@@ -1514,13 +1583,13 @@ pub(crate) mod guarded {
                 if d.advance_target() != Some(ack.target) {
                     return Err(Error::AcknowledgementDoesNotMatch);
                 }
-                before_write()?;
+                before_write(store)?;
                 store.persist_advance_to(tag, ack.target)
             }
         }
     }
 
-    /// The rollback's seven arguments plus the check run before the write.
+    /// The rollback's seven arguments plus the step run before the write.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn rollback_after_operator_review<M: Medium, T: Transport>(
         store: &mut Keystore<M>,
@@ -1530,7 +1599,7 @@ pub(crate) mod guarded {
         ack: RollbackAcknowledgement,
         scope: &ScanScope,
         cancel: &Cancel<'_>,
-        before_write: impl FnOnce() -> Result<()>,
+        before_write: impl FnOnce(&mut Keystore<M>) -> Result<()>,
     ) -> Result<WotsIndex> {
         if ack.tag != *tag {
             return Err(Error::AcknowledgementDoesNotMatch);
@@ -1541,7 +1610,7 @@ pub(crate) mod guarded {
                 if d.rollback_target() != Some(ack.target) {
                     return Err(Error::AcknowledgementDoesNotMatch);
                 }
-                before_write()?;
+                before_write(store)?;
                 store.persist_rollback_to(tag, ack.target)
             }
         }
@@ -1572,7 +1641,7 @@ pub fn rollback_after_operator_review<M: Medium, T: Transport>(
     scope: &ScanScope,
     cancel: &Cancel<'_>,
 ) -> Result<WotsIndex> {
-    guarded::rollback_after_operator_review(store, client, tag, access, ack, scope, cancel, || Ok(()))
+    guarded::rollback_after_operator_review(store, client, tag, access, ack, scope, cancel, |_| Ok(()))
 }
 
 /// Resubmits a saved copy of a transaction whose settle the chain has

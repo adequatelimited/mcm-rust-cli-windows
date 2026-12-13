@@ -5,7 +5,8 @@
 //!
 //! `create` signs nothing and constructs no `Wallet`, so it runs before the
 //! account is funded. (Every command that goes through `Wallet::open` refuses
-//! a tag the ledger has never held.)
+//! a tag the ledger has never held, unless `add` stored the account as new;
+//! `create` marks nothing, so its account 0 is refused until it is funded.)
 //!
 //! # The recovery phrase
 //!
@@ -302,8 +303,10 @@ pub fn orchestrate<T: Terminal>(
         return refused(nothing_was_created(format!(
             "a keystore already exists at {} (its {what} is present). Nothing was shown and \
              nothing was changed. `create` makes a new store: use a different --dir for one. To \
-             add an account to this store, run `restore --account N` against it; `address` \
-             lists what it holds.",
+             add an account to this store, run `restore --account N` against it for an account \
+             that may have been used or funded, which asks the chain where its key stands, or \
+             `add --account N` only for one never used anywhere, which stores it as new and asks \
+             no node; `address` lists what it holds.",
             dir.display()
         )));
     }
@@ -476,9 +479,9 @@ fn created_text(dir: &Path, dest: &str, confirmed: Option<usize>) -> String {
         "\nThat destination is where funds are sent -- Base58 over the tag and its CRC16, the \
          form every Mochimo wallet takes. Give it to whoever is paying you.\n\nNext: `address` \
          with no argument prints it again, and `address <destination>` adds the 40-byte ledger \
-         address; both need no `--node` and work before this account has any funds. Every other \
-         command asks a node first, requires `--node`, and refuses until the account has been \
-         funded at least once.",
+         address; both need no `--node` and work before this account has any funds. `balance`, \
+         `send` and every other command that opens the wallet ask a node first, require `--node`, \
+         and refuse this account until it has been funded at least once.",
     );
     out
 }

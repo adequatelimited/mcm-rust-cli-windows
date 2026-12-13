@@ -120,7 +120,8 @@
 //!
 //! The record body, which holds imported roots and the master seed, is sealed
 //! with ChaCha20-Poly1305 under an Argon2id key derived from the password. A
-//! stolen `accounts.mks` alone yields nothing.
+//! stolen `accounts.mks` alone yields no key, record or metadata value; its
+//! length and version word show the store's shape (see `format`).
 //!
 //! Every rewrite copies the store into a new inode, and old inodes, journals
 //! and filesystem snapshots may keep superseded copies. Those are ciphertext
@@ -139,14 +140,18 @@
 //! commits the directory entry a rename writes. A commit writes the slot file
 //! not holding the newest image, in place, and flushes it with
 //! `FlushFileBuffers` before [`Durable`] is minted; `open` takes the newer of
-//! the two intact images. A power cut can undo only a write not yet flushed,
-//! which no receipt attests, and cannot bring back a state older than one a
-//! receipt attested. That a returned flush is on the device rests on
-//! Microsoft's documentation and the device, as `fsync` does on Unix
-//! (`medium` cites the pages). On a Windows runner the same instrument drives
-//! kills at syscall boundaries and writes torn in any mix of sectors, in tests
-//! with the same names as the Unix ones. The store directory's own entry in
-//! its parent is not flushed on Windows (see above).
+//! the two intact images. A commit whose image carries a lower version word
+//! than the one it supersedes then makes the superseded slot vacant, flushed
+//! too, so that an older build does not meet a version it cannot read beside
+//! the newest image (`Keystore::write_slots`). A power cut can undo only a
+//! write not yet flushed, which no receipt attests, and cannot bring back a
+//! state older than one a receipt attested. That a returned flush is on the
+//! device rests on Microsoft's documentation and the device, as `fsync` does
+//! on Unix (`medium` cites the pages). On a Windows runner the same
+//! instrument drives kills at syscall boundaries and writes torn in any mix
+//! of sectors, in tests with the same names as the Unix ones. The store
+//! directory's own entry in its parent is not flushed on Windows (see
+//! above).
 
 // The keystore's storage guarantees rest on Unix's rename(2), directory fsync
 // and flock(2), and on Windows' two slot files flushed in place with
@@ -172,7 +177,7 @@ pub mod sign;
 mod slots;
 pub mod spend;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, TryLockError};
 #[cfg(windows)]
 use std::fs;
@@ -195,12 +200,73 @@ pub use medium::{Call, Disk, Instrumented, Medium};
 pub use sign::{KeyAccess, SpendSignature};
 pub use spend::SpendAddresses;
 
-use format::{RecordRef, Slot};
+use format::{RecordRef, Slot, WalletMeta};
 #[cfg(windows)]
 use medium::SLOT1_NAME;
 use medium::{SNAPSHOT_NAME, TEMP_NAME};
 
 pub(crate) const LOCK_NAME: &str = "keystore.lock";
+
+/// The prefix of every wallet-metadata name the library keeps its own state
+/// under. [`Keystore::set_wallet_meta`] and [`Keystore::remove_wallet_meta`]
+/// refuse such a name ([`Error::MetaNameReserved`]), so no consumer can write
+/// or remove one of the library's entries; reading one is permitted.
+pub const RESERVED_META_PREFIX: &str = "mochimo-crypto.";
+
+/// The metadata methods' name rule: the wire's
+/// ([`format::checked_meta_name`]), and no name under
+/// [`RESERVED_META_PREFIX`]. Checked before anything is sealed.
+fn checked_consumer_meta_name(name: &str) -> Result<()> {
+    format::checked_meta_name(name)?;
+    if name.starts_with(RESERVED_META_PREFIX) {
+        return Err(Error::MetaNameReserved);
+    }
+    Ok(())
+}
+
+/// The reserved wallet-metadata name of the awaiting-balance mark: the tags
+/// of the accounts [`Keystore::add_awaiting`] stored as new and no command
+/// has since seen the chain show, 20 bytes each, strictly ascending. The
+/// entry exists only while it names an account.
+pub(crate) const AWAITING_MARK: &str = "mochimo-crypto.awaiting";
+
+/// The tags the awaiting-balance mark in `meta` names; empty when there is
+/// no mark.
+///
+/// # Errors
+///
+/// [`Error::Corrupt`], at the offset within the value, for a value that is
+/// not a whole number of tags in strictly ascending order. Only a writer
+/// other than this library produces one.
+fn marks_in(meta: &WalletMeta) -> Result<BTreeSet<Tag>> {
+    let mut tags = BTreeSet::new();
+    let Some(value) = meta.get(AWAITING_MARK) else {
+        return Ok(tags);
+    };
+    let (whole, rest) = value.as_chunks::<{ crate::consts::ADDR_TAG_LEN }>();
+    if !rest.is_empty() {
+        return Err(Error::Corrupt {
+            what: "awaiting-balance mark is not a whole number of tags",
+            offset: value.len() - rest.len(),
+        });
+    }
+    for (n, tag) in whole.iter().enumerate() {
+        if tags.last().is_some_and(|last| last >= tag) {
+            return Err(Error::Corrupt {
+                what: "awaiting-balance mark is not strictly ascending",
+                offset: n * crate::consts::ADDR_TAG_LEN,
+            });
+        }
+        tags.insert(*tag);
+    }
+    Ok(tags)
+}
+
+/// The awaiting-balance mark's value for `tags`: each tag, ascending. Held
+/// in the buffer every metadata value is held in, though a tag is public.
+fn mark_value(tags: &BTreeSet<Tag>) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(tags.iter().flat_map(|t| t.iter().copied()).collect())
+}
 
 /// Evidence that the commit's durable steps completed: on Unix all four,
 /// ending with the directory fsync; on Windows the slot writes, ending with
@@ -227,6 +293,10 @@ pub struct AccountView {
     pub tag: Tag,
     pub kind: AccountKind,
     pub wots_index: WotsIndex,
+    /// The account index a derived account was derived at; `None` for the
+    /// imported and SDK kinds, which carry no index. This is the index
+    /// `Account::derive` took, not a key position.
+    pub account_index: Option<u32>,
     /// The open reservation, if one is open.
     pub pending: Option<Pending>,
     /// The last settled reservation, kept until the index moves: replaced by
@@ -258,14 +328,20 @@ pub struct Keystore<M: Medium = Disk> {
     /// The master seed the store holds, if any. Held for the handle's life,
     /// which is one command, and zeroized on drop.
     master: Option<Secret<SEED_LEN>>,
+    /// The wallet-scoped metadata the store holds. Rides the AEAD body, so
+    /// it is encrypted by construction, and is carried through every commit.
+    /// Never changed before a commit returns `Ok`. In memory its names and
+    /// values are overwritten as they are replaced, removed or dropped
+    /// (`format::WalletMeta`).
+    meta: format::WalletMeta,
     /// The store key and its derivation inputs. Derived once at open, because
     /// Argon2id costs about seventy milliseconds per derivation.
     crypto: StoreCrypto,
-    /// The format version the snapshot had when this handle opened it
-    /// (`format::VERSION` for a store this handle created), and the version
-    /// on disk now. Every commit seals `format::VERSION`, so the two differ
-    /// once this handle has rewritten an older store; `open` never writes.
-    /// See [`Keystore::upgraded_from`].
+    /// The format version the snapshot had when this handle opened it (for
+    /// a store this handle created, the version `create` wrote), and the
+    /// version of the image on disk now, which is the one the last commit
+    /// sealed: 4 while the wallet metadata is empty, 5 while it holds a
+    /// name. `open` never writes. See [`Keystore::upgraded_from`].
     opened_version: u16,
     on_disk_version: u16,
     /// On Windows, the two slot files and what this handle knows of them.
@@ -279,10 +355,12 @@ struct Slots {
     /// Slot 0 and slot 1, held for the handle's life and shared for reading
     /// alone (`perms::open_slot`); `None` for a slot file not there yet.
     held: [Option<File>; 2],
-    /// The slot holding the newest image, which no commit writes, and which
-    /// is on the device: `open` flushes it before the handle exists, and a
-    /// commit flushes what it writes before that becomes the newest. `None`
-    /// only inside `create`, before its commit.
+    /// The slot holding the newest image, which is on the device: `open`
+    /// flushes it before the handle exists, and a commit flushes what it
+    /// writes before that becomes the newest. A commit writes it only after
+    /// the other slot holds the new image, flushed, and only to make it
+    /// vacant, when that image lowered the version word. `None` only inside
+    /// `create`, before its commit.
     newest: Option<usize>,
     /// Whether slot 0 has yet to become a frame: it holds a store in the
     /// rename layout, or nothing yet. Until it is one, a build that reads
@@ -528,18 +606,24 @@ impl<M: Medium> Keystore<M> {
                 slots: BTreeMap::new(),
             },
             master: None,
+            meta: WalletMeta::default(),
             crypto: StoreCrypto {
                 key,
                 kdf,
                 salt: init.salt,
                 nonce_seed: init.nonce_seed,
             },
-            opened_version: format::VERSION,
-            on_disk_version: format::VERSION,
+            opened_version: format::V4_VERSION,
+            on_disk_version: format::V4_VERSION,
             #[cfg(windows)]
             slots: Slots::fresh(),
         };
-        let image = ks.seal(&[], 0)?;
+        let image = ks.seal(&[], 0, &ks.meta)?;
+        // The handle starts at the version its first image carries, so a
+        // store it created reports no crossing it did not make.
+        let version = format::read_header(&image)?.version;
+        ks.opened_version = version;
+        ks.on_disk_version = version;
         // Flush `dir`'s entry in its parent before the first commit, whether
         // or not this call created `dir`. A failure refuses `create`. On
         // Windows the medium's `fsync_parent` flushes nothing, as Win32
@@ -629,6 +713,7 @@ impl<M: Medium> Keystore<M> {
                 slots: parsed.slots,
             },
             master: parsed.master,
+            meta: parsed.meta,
             crypto: StoreCrypto {
                 key,
                 kdf,
@@ -714,6 +799,7 @@ impl<M: Medium> Keystore<M> {
                 slots: taken.parsed.slots,
             },
             master: taken.parsed.master,
+            meta: taken.parsed.meta,
             crypto: StoreCrypto {
                 key: taken.key,
                 kdf: taken.kdf,
@@ -745,13 +831,21 @@ impl<M: Medium> Keystore<M> {
         &mut self.medium
     }
 
-    /// Encode and seal one image, deriving the nonce from `generation`.
-    fn seal(&self, records: &[RecordRef<'_>], generation: u64) -> Result<Zeroizing<Vec<u8>>> {
+    /// Encode and seal one image, deriving the nonce from `generation`. The
+    /// caller names the metadata the image carries, so a write can seal its
+    /// own prospective map before anything in memory moves.
+    fn seal(
+        &self,
+        records: &[RecordRef<'_>],
+        generation: u64,
+        meta: &WalletMeta,
+    ) -> Result<Zeroizing<Vec<u8>>> {
         let nonce = crypt::nonce_for(&self.crypto.nonce_seed, generation);
         format::encode(
             records,
             generation,
             self.master.as_ref(),
+            meta,
             self.crypto.kdf,
             &self.crypto.salt,
             &self.crypto.key,
@@ -790,17 +884,45 @@ impl<M: Medium> Keystore<M> {
             tag: *tag,
             kind: s.account.kind(),
             wots_index: s.account.wots_index(),
+            account_index: s.account.account_index(),
             pending: s.pending,
             settled: s.settled,
         }))
     }
 
     /// The format version this handle opened, once a commit under this
-    /// handle has rewritten the store in the current version. `None` for a
-    /// store created by this build, a current-version store, or an older
-    /// store not yet written (`open` never rewrites).
+    /// handle has rewritten the store in a higher version: one that a build
+    /// reading only the opened version cannot open. A commit seals version 4
+    /// while the wallet metadata is empty and version 5 while it holds a
+    /// name, so this is `Some(3)` after any commit to a version-3 store and
+    /// `Some(4)` once a name is stored in a version-4 one.
+    ///
+    /// `None` for a store this handle created (`create` writes version 4 and
+    /// reports it as opened), a store not yet written (`open` never
+    /// rewrites), a commit that wrote the version opened, and a commit that
+    /// wrote a lower one (the last name removed from a version-5 store),
+    /// which every build that opened the store before still opens. The
+    /// version on disk now is [`Keystore::format_version`].
+    ///
+    /// The comparison is with the version opened, for the handle's whole
+    /// life, so a long-lived handle reports only a raise above that version.
+    /// One opened at version 5 that lowers the store to 4 (the last name
+    /// removed, or the last awaiting-balance mark cleared) and then raises
+    /// it to 5 again reports `None` for the second raise, although builds
+    /// that read version 4 and not 5 opened the store between the two and
+    /// do not after. A consumer that holds one handle across writes and
+    /// reports each crossing compares [`Keystore::format_version`] before
+    /// and after each write.
     pub fn upgraded_from(&self) -> Option<u16> {
-        (self.opened_version != self.on_disk_version).then_some(self.opened_version)
+        (self.on_disk_version > self.opened_version).then_some(self.opened_version)
+    }
+
+    /// The format version of the image on disk now: the one `open` read, or
+    /// `create` wrote, until a commit under this handle seals another. It
+    /// moves both ways: a commit seals version 5 while the wallet metadata
+    /// holds a name and version 4 while it holds none.
+    pub fn format_version(&self) -> u16 {
+        self.on_disk_version
     }
 
     /// The stored identity of this account's key stream (the rotation-0
@@ -849,6 +971,7 @@ impl<M: Medium> Keystore<M> {
             &records,
             next_gen,
             Some(master),
+            &self.meta,
             self.crypto.kdf,
             &self.crypto.salt,
             &self.crypto.key,
@@ -868,28 +991,62 @@ impl<M: Medium> Keystore<M> {
         Ok(slots.keys().copied().collect())
     }
 
+    /// The highest stored derived account index, from the records alone.
+    ///
+    /// Imported and SDK accounts carry no index and contribute none. `None`
+    /// when the store holds no derived account, in which case the next index
+    /// is 0.
+    ///
+    /// # Errors
+    ///
+    /// Any error the store raises reading its records.
+    pub fn highest_account_index(&self) -> Result<Option<u32>> {
+        let mut highest: Option<u32> = None;
+        for tag in self.tags()? {
+            if let Some(view) = self.view(&tag)? {
+                if let Some(n) = view.account_index {
+                    highest = Some(match highest {
+                        Some(h) if h >= n => h,
+                        _ => n,
+                    });
+                }
+            }
+        }
+        Ok(highest)
+    }
+
     /// The four steps, in order, and the only constructor of [`Durable`]. On
     /// any error the handle is poisoned and no further filesystem operation
     /// is performed, so the disk holds what the interrupted step left. On
     /// Windows the steps are the slot writes in `Keystore::write_slots`,
     /// which return into the same arms.
     fn commit(&mut self, image: &[u8]) -> Result<Durable> {
+        // The version the image was sealed under: 4 without wallet metadata,
+        // 5 with it. Read before anything is written; an image whose header
+        // does not read is refused through the same arm as a failed step.
+        let sealed = format::read_header(image).map(|framed| framed.version);
         #[cfg(windows)]
         let dir = self.dir.clone();
         #[cfg(windows)]
-        let outcome = self.write_slots(&dir, image);
+        let outcome = sealed.and_then(|version| {
+            let lower = version < self.on_disk_version;
+            self.write_slots(&dir, image, lower).map(|()| version)
+        });
         #[cfg(unix)]
-        let outcome = (|| -> Result<()> {
+        let outcome = sealed.and_then(|version| {
             let written = self.medium.write_temp(&self.directory, image)?;
             let synced = self.medium.fsync_file(written)?;
             let renamed = self.medium.rename(synced, &self.directory)?;
-            self.medium.fsync_dir(renamed, &self.directory)
-        })();
+            self.medium.fsync_dir(renamed, &self.directory)?;
+            Ok(version)
+        });
         match outcome {
-            Ok(()) => {
-                // Every image this handle seals is `format::VERSION`, so an
-                // older store is upgraded by its first commit.
-                self.on_disk_version = format::VERSION;
+            Ok(version) => {
+                // The image on disk is now the one just sealed, whichever way
+                // its version moved: an older store is upgraded by its first
+                // commit, and a store whose last wallet-metadata name was
+                // removed is version 4.
+                self.on_disk_version = version;
                 Ok(Durable(()))
             }
             Err(e) => {
@@ -913,16 +1070,39 @@ impl<M: Medium> Keystore<M> {
     /// When neither slot holds anything yet (`create`), the image goes to
     /// slot 1 and slot 0 is made vacant after it, so an existing
     /// `accounts.mks` means an image is on the device.
+    ///
+    /// `lower` says the image carries a lower version word than the newest
+    /// one, which it supersedes: version 4 after the last wallet-metadata
+    /// name is removed from a version-5 store. The superseded image would
+    /// otherwise stay intact in the other slot, and a build that reads
+    /// version 4 and not 5 refuses a store whose slots hold any intact image
+    /// of a version it does not read, whichever is newer. So, once the new
+    /// slot is flushed, the superseded slot is overwritten with the vacant
+    /// frame and flushed, in the order the plain image above is overwritten.
+    /// A crash between the two flushes leaves the new image the newest and
+    /// the superseded one beside it: this build opens the new image, and a
+    /// build that does not read the superseded version refuses the store
+    /// until the next commit overwrites that slot.
     #[cfg(windows)]
-    fn write_slots(&mut self, dir: &Path, image: &[u8]) -> Result<()> {
+    fn write_slots(&mut self, dir: &Path, image: &[u8], lower: bool) -> Result<()> {
         let target = if self.slots.newest == Some(1) { 0 } else { 1 };
         let framed = slots::frame(image)?;
         let written = self.medium.write_slot(dir, target, &mut self.slots.held[target], &framed)?;
         let _flushed = self.medium.flush_slot(written)?;
-        if target == 1 && self.slots.vacate {
+        let made_vacant = target == 1 && self.slots.vacate;
+        if made_vacant {
             let vacant = slots::frame(&[])?;
             let written = self.medium.write_slot(dir, 0, &mut self.slots.held[0], &vacant)?;
             let _flushed = self.medium.flush_slot(written)?;
+        }
+        // The superseded image is in the slot that held the newest one,
+        // unless the step above has just made that slot vacant.
+        if lower && !made_vacant {
+            if let Some(superseded) = self.slots.newest {
+                let vacant = slots::frame(&[])?;
+                let written = self.medium.write_slot(dir, superseded, &mut self.slots.held[superseded], &vacant)?;
+                let _flushed = self.medium.flush_slot(written)?;
+            }
         }
         self.slots.vacate = false;
         self.slots.newest = Some(target);
@@ -989,7 +1169,41 @@ impl<M: Medium> Keystore<M> {
     /// A store with no master seed accepts a derived account's stored
     /// identity; it cannot sign for that account until a master is present,
     /// and `sign_spend` re-derives it then.
+    ///
+    /// The account is not marked as awaiting balance: that is
+    /// [`Keystore::add_awaiting`]'s, which only the `add` command's path
+    /// calls. The wallet therefore refuses an account added here while the
+    /// chain answers *account not found* for it, as it refuses every
+    /// unexplained account.
     pub fn add(&mut self, account: Account) -> Result<()> {
+        self.add_marked(account, false)
+    }
+
+    /// [`Keystore::add`], with the account's tag put in the awaiting-balance
+    /// mark in the same commit, so the record and its mark are on disk
+    /// together or not at all. The mark is what lets the wallet partition the
+    /// account as awaiting balance while the chain answers *account not
+    /// found* for it (see `wallet`'s module documentation), and only the
+    /// `add` command's path ([`crate::cli::add::add_account`]) calls this.
+    ///
+    /// The mark is wallet metadata, so a store that held none is sealed as
+    /// version 5 from this commit and [`Keystore::upgraded_from`] reports the
+    /// crossing; the mark leaves with the last account the chain shows
+    /// ([`Keystore::clear_awaiting`]).
+    ///
+    /// # Errors
+    ///
+    /// The errors of [`Keystore::add`]; [`Error::AwaitingMarkFull`] when the
+    /// mark has no room for another tag within the metadata section's cap;
+    /// and [`Error::Corrupt`] when the mark already in the store cannot be
+    /// read. Nothing is written on any of them.
+    pub(crate) fn add_awaiting(&mut self, account: Account) -> Result<()> {
+        self.add_marked(account, true)
+    }
+
+    /// The commit behind [`Keystore::add`] and [`Keystore::add_awaiting`]:
+    /// the account, and when `mark`, its tag in the awaiting-balance mark.
+    fn add_marked(&mut self, account: Account, mark: bool) -> Result<()> {
         let tag = account.tag();
         let (generation, slots) = self.live()?;
         if slots.contains_key(&tag) {
@@ -1017,7 +1231,18 @@ impl<M: Medium> Keystore<M> {
             max: u64::MAX - 1,
             got: generation,
         })?;
-        let image = self.seal(&Self::records_with(slots, None, Some((&account, tag))), next_gen)?;
+        // The metadata this commit seals: the store's own, or a prospective
+        // map with the tag in the mark. Memory is never changed before a
+        // commit returns `Ok`.
+        let marked = match mark {
+            true => Some(self.meta_marking(tag)?),
+            false => None,
+        };
+        let image = self.seal(
+            &Self::records_with(slots, None, Some((&account, tag))),
+            next_gen,
+            marked.as_ref().unwrap_or(&self.meta),
+        )?;
         let _durable: Durable = self.commit(&image)?;
         let (g, slots) = self.live_mut()?;
         *g = next_gen;
@@ -1029,7 +1254,103 @@ impl<M: Medium> Keystore<M> {
                 settled: None,
             },
         );
+        if let Some(meta) = marked {
+            self.meta = meta;
+        }
         Ok(())
+    }
+
+    /// The wallet metadata with `tag` added to the awaiting-balance mark.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AwaitingMarkFull`] when the section would pass its cap, and
+    /// [`Error::Corrupt`] for a mark that cannot be read.
+    fn meta_marking(&self, tag: Tag) -> Result<WalletMeta> {
+        let mut tags = marks_in(&self.meta)?;
+        let marked = tags.len();
+        tags.insert(tag);
+        let mut meta = self.meta.clone();
+        meta.insert(AWAITING_MARK, mark_value(&tags));
+        match format::meta_section_len(&meta) {
+            Some(len) if len <= format::MAX_META_SECTION => Ok(meta),
+            _ => Err(Error::AwaitingMarkFull { marked }),
+        }
+    }
+
+    /// The accounts the awaiting-balance mark names: those
+    /// [`Keystore::add_awaiting`] stored as new that no command has since
+    /// seen the chain show. Empty when the store holds no mark.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Poisoned`] after a failed commit, and [`Error::Corrupt`] for
+    /// a mark that is not a whole number of tags in strictly ascending order,
+    /// which only a writer other than this library produces. Every caller
+    /// then holds no account as awaiting, as in a store with no mark.
+    pub(crate) fn awaiting_marks(&self) -> Result<BTreeSet<Tag>> {
+        self.live()?;
+        marks_in(&self.meta)
+    }
+
+    /// Take the accounts in `shown` out of the awaiting-balance mark, in one
+    /// commit, because the chain has shown each of them. `Wallet::open`
+    /// calls this before it returns, and so do `status`, `reconcile`,
+    /// `discover`, `restore` and `import` without a wallet, except on the
+    /// refusals the specification's *Clearing the mark* names.
+    ///
+    /// A tag the mark does not name is passed over, and when the mark names
+    /// none of `shown` (or cannot be read, so names none) nothing is
+    /// written. Taking out the last tag removes the entry, so a store whose
+    /// metadata held only the mark is sealed as version 4, the
+    /// superseded Windows slot made vacant as [`Keystore::remove_wallet_meta`]
+    /// does. Returns the tags this commit took out, in tag order.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::AwaitingMarkNotCleared`], carrying the cause, when the commit
+    /// could not be made. The handle is poisoned then, as after every failed
+    /// commit, whichever step failed, so the operation that asked refuses.
+    pub(crate) fn clear_awaiting(&mut self, shown: &[Tag]) -> Result<Vec<Tag>> {
+        let not_cleared = |cause: Error| Error::AwaitingMarkNotCleared { cause: Box::new(cause) };
+        self.live().map_err(not_cleared)?;
+        let Ok(mut tags) = marks_in(&self.meta) else {
+            return Ok(Vec::new());
+        };
+        let mut cleared: Vec<Tag> = shown.iter().copied().filter(|t| tags.remove(t)).collect();
+        if cleared.is_empty() {
+            return Ok(cleared);
+        }
+        cleared.sort_unstable();
+        let mut meta = self.meta.clone();
+        if tags.is_empty() {
+            meta.remove(AWAITING_MARK);
+        } else {
+            meta.insert(AWAITING_MARK, mark_value(&tags));
+        }
+        let sealed = self.live().and_then(|(generation, slots)| {
+            let next_gen = generation.checked_add(1).ok_or(Error::Range {
+                what: "keystore generation",
+                min: 0,
+                max: u64::MAX - 1,
+                got: generation,
+            })?;
+            Ok((next_gen, self.seal(&Self::records_with(slots, None, None), next_gen, &meta)?))
+        });
+        let (next_gen, image) = match sealed {
+            Ok(sealed) => sealed,
+            // Nothing was written, but the caller's rule is a poisoned
+            // handle on any failure here, as after a failed commit.
+            Err(e) => {
+                self.state = State::Poisoned(e.clone());
+                return Err(not_cleared(e));
+            }
+        };
+        let _durable: Durable = self.commit(&image).map_err(not_cleared)?;
+        let (g, _) = self.live_mut().map_err(not_cleared)?;
+        *g = next_gen;
+        self.meta = meta;
+        Ok(cleared)
     }
 
     /// The stream identity an account's key material produces: from the root
@@ -1180,7 +1501,7 @@ impl<M: Medium> Keystore<M> {
         })?;
         let image = {
             let (_, slots) = self.live()?;
-            self.seal(&Self::records_with(slots, Some((tag, next, pending, settled)), None), next_gen)?
+            self.seal(&Self::records_with(slots, Some((tag, next, pending, settled)), None), next_gen, &self.meta)?
         };
         let durable = self.commit(&image)?;
         // Apply in memory exactly what disk now holds. An error here would
@@ -1234,7 +1555,7 @@ impl<M: Medium> Keystore<M> {
             max: u64::MAX - 1,
             got: generation,
         })?;
-        let image = self.seal(&Self::records_with(slots, Some((tag, index, None, Some(block))), None), next_gen)?;
+        let image = self.seal(&Self::records_with(slots, Some((tag, index, None, Some(block))), None), next_gen, &self.meta)?;
         let _durable: Durable = self.commit(&image)?;
         // Apply in memory what disk now holds; an error here poisons, as in
         // `advance_committed`.
@@ -1247,6 +1568,119 @@ impl<M: Medium> Keystore<M> {
             Ok(())
         })();
         self.poison_on(applied)
+    }
+
+    /// Store one value in the wallet-scoped metadata, and commit.
+    ///
+    /// The metadata rides the AEAD body, so it is encrypted by construction:
+    /// one password protects it, and moving, copying or backing up the store
+    /// carries it along. The commit is an ordinary one -- whole-image
+    /// rewrite, generation bump, fresh nonce -- so crash safety matches every
+    /// other keystore write, and this method always commits. Inserting a
+    /// name that is already present overwrites it.
+    ///
+    /// The library never interprets `value`: it is stored and returned as
+    /// opaque bytes, so a consumer's document format can evolve without a
+    /// library release. Names are governed by convention only, not by a
+    /// registry: a consumer namespaces its own keys (reverse-DNS style, for
+    /// example `app.example.labels`) and other consumers' keys are carried
+    /// verbatim through its commits. A name is printable ASCII,
+    /// [`format::META_NAME_MIN`]..=[`format::META_NAME_MAX`] bytes, and does
+    /// not begin [`RESERVED_META_PREFIX`]: the library keeps its own state
+    /// under that prefix, and no consumer can write it.
+    ///
+    /// The first name stored in a store with no metadata crosses the
+    /// format version: the store is sealed as version 5 from this commit on,
+    /// and a build that reads version 4 and not 5 refuses it until the last
+    /// name is removed again ([`Keystore::remove_wallet_meta`]).
+    /// [`Keystore::upgraded_from`] reports the crossing.
+    ///
+    /// The store keeps its own copy of `name` and `value`, overwritten when
+    /// it is replaced or removed and when the handle drops, as the decrypted
+    /// store body is; the caller's `value` stays the caller's to scrub.
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Range`] for a name outside the rule, naming the length or
+    /// the offending byte, and for a value that would push the section past
+    /// its 64 KiB cap; [`Error::MetaNameReserved`] for a name beginning
+    /// [`RESERVED_META_PREFIX`]. A refused write changes nothing, on disk or
+    /// in memory. The errors any other keystore write can raise: a commit
+    /// that fails poisons the handle, as every failed commit does (module
+    /// doc, "Monotonic per tag"), so a failed edit ends the session's use of
+    /// this handle for settling and signing too, and the remedy is to drop
+    /// and reopen, never to retry.
+    pub fn set_wallet_meta(&mut self, name: &str, value: &[u8]) -> Result<Durable> {
+        checked_consumer_meta_name(name)?;
+        let (generation, slots) = self.live()?;
+        // The prospective map is sealed, never the live one: memory is
+        // never changed before a commit returns `Ok`.
+        let mut meta = self.meta.clone();
+        meta.insert(name, Zeroizing::new(value.to_vec()));
+        let next_gen = generation.checked_add(1).ok_or(Error::Range {
+            what: "keystore generation",
+            min: 0,
+            max: u64::MAX - 1,
+            got: generation,
+        })?;
+        let image = self.seal(&Self::records_with(slots, None, None), next_gen, &meta)?;
+        let durable = self.commit(&image)?;
+        let (g, _) = self.live_mut()?;
+        *g = next_gen;
+        self.meta = meta;
+        Ok(durable)
+    }
+
+    /// Remove one name from the wallet-scoped metadata, and commit.
+    ///
+    /// Removing an absent but rule-conforming name succeeds and does nothing:
+    /// nothing changed, so there is no commit and the generation does not
+    /// move.
+    ///
+    /// Removing the last name seals the store as version 4, which
+    /// every build that reads version 4 opens. On Windows the commit also
+    /// makes the slot holding the version-5 image it supersedes vacant (see
+    /// `Keystore::write_slots`).
+    ///
+    /// # Errors
+    ///
+    /// [`Error::Range`] for a name outside the rule,
+    /// [`Error::MetaNameReserved`] for a name beginning
+    /// [`RESERVED_META_PREFIX`], present or not, and the errors any other
+    /// keystore write can raise, a failed commit poisoning the handle as
+    /// [`Keystore::set_wallet_meta`] describes.
+    pub fn remove_wallet_meta(&mut self, name: &str) -> Result<()> {
+        checked_consumer_meta_name(name)?;
+        let (generation, slots) = self.live()?;
+        if !self.meta.contains_key(name) {
+            return Ok(());
+        }
+        let mut meta = self.meta.clone();
+        meta.remove(name);
+        let next_gen = generation.checked_add(1).ok_or(Error::Range {
+            what: "keystore generation",
+            min: 0,
+            max: u64::MAX - 1,
+            got: generation,
+        })?;
+        let image = self.seal(&Self::records_with(slots, None, None), next_gen, &meta)?;
+        let _durable: Durable = self.commit(&image)?;
+        let (g, _) = self.live_mut()?;
+        *g = next_gen;
+        self.meta = meta;
+        Ok(())
+    }
+
+    /// The value stored under one wallet-metadata name, if any.
+    ///
+    /// The bytes come back exactly as they were written: the library never
+    /// interprets a consumer's value. A name that is absent, including one
+    /// this build's name rule would refuse, reads as `None`. A name beginning
+    /// [`RESERVED_META_PREFIX`] reads like any other; only writing one is
+    /// refused.
+    pub fn wallet_meta_value(&self, name: &str) -> Result<Option<&[u8]>> {
+        self.live()?;
+        Ok(self.meta.get(name))
     }
 
     /// Consume the handle into its records: the only path by which key
@@ -1280,12 +1714,13 @@ impl<M: Medium> core::fmt::Debug for Keystore<M> {
 mod tests {
     //! Tests for what only this module can reach: `advance_committed` is
     //! private, and every public caller validates its arguments before
-    //! sealing.
-    // Not under Miri: the only test here is skipped under Miri.
+    //! sealing; and the awaiting-balance mark, whose reserved name no public
+    //! write takes, so only a test here can put a malformed one on disk.
+    // Not under Miri: every test here is skipped under Miri.
     #[cfg(not(miri))]
     use super::*;
 
-    // Not under Miri: only used by the test skipped under Miri.
+    // Not under Miri: only used by the tests skipped under Miri.
     #[cfg(not(miri))]
     fn scratch(name: &str) -> std::path::PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -1295,10 +1730,10 @@ mod tests {
         std::env::temp_dir().join(format!("mcm-keystore-unit-{name}-{}-{nanos}", std::process::id()))
     }
 
-    // Not under Miri: only used by the test skipped under Miri.
+    // Not under Miri: only used by the tests skipped under Miri.
     #[cfg(not(miri))]
     const PASSWORD: &[u8] = b"unit-test-password-not-for-use";
-    // Not under Miri: only used by the test skipped under Miri.
+    // Not under Miri: only used by the tests skipped under Miri.
     #[cfg(not(miri))]
     const NONCE_SEED: [u8; NONCE_SEED_LEN] = [4u8; NONCE_SEED_LEN];
 
@@ -1362,5 +1797,126 @@ mod tests {
         assert_eq!(view.wots_index, WotsIndex::ZERO, "the image on disk moved the position");
         drop(reopened);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A node that answers *account not found* for every tag.
+    #[cfg(not(miri))]
+    struct NothingFound;
+
+    #[cfg(not(miri))]
+    impl crate::mesh::Transport for NothingFound {
+        fn post(&self, _path: &str, _body: &[u8]) -> Result<Vec<u8>> {
+            Ok(br#"{"code":4,"message":"Account not found","retriable":false}"#.to_vec())
+        }
+    }
+
+    /// A store on disk holding account 0 of `master`, stored through `add`'s
+    /// path and so marked, and account 1, unmarked, both at key position 0.
+    /// With `mark` given, the mark's value is replaced by it in memory before
+    /// the commit that adopts the master, so that value is what the disk
+    /// holds: no public write takes the reserved name.
+    #[cfg(not(miri))]
+    fn store_with_mark(name: &str, master: &Secret<SEED_LEN>, mark: Option<&[u8]>) -> std::path::PathBuf {
+        let dir = scratch(name);
+        let init = Init {
+            password: PASSWORD,
+            salt: [3u8; SALT_LEN],
+            nonce_seed: NONCE_SEED,
+            kdf: Kdf::CHEAP_FOR_TESTS,
+        };
+        let mut ks = Keystore::create(&dir, &init).unwrap_or_else(|e| panic!("{e}"));
+        ks.add_awaiting(Account::derive(master, 0)).unwrap_or_else(|e| panic!("{e}"));
+        ks.add(Account::derive(master, 1)).unwrap_or_else(|e| panic!("{e}"));
+        if let Some(value) = mark {
+            ks.meta.insert(AWAITING_MARK, Zeroizing::new(value.to_vec()));
+        }
+        let _durable = ks.adopt_master(master).unwrap_or_else(|e| panic!("{e}"));
+        dir
+    }
+
+    /// The store in `dir`, opened from disk.
+    #[cfg(not(miri))]
+    fn reopened(dir: &std::path::Path) -> Keystore {
+        let unlock = Unlock {
+            password: PASSWORD,
+            nonce_seed: NONCE_SEED,
+        };
+        Keystore::open(dir, &unlock).unwrap_or_else(|e| panic!("reopen: {e}"))
+    }
+
+    /// A malformed awaiting-balance mark names no account. Only a writer
+    /// other than this library leaves one: a value that is not a whole
+    /// number of tags, or whose tags are not strictly ascending. With either
+    /// on disk, a clearing names nothing and writes nothing; `add` refuses
+    /// to extend the mark as `Corrupt`, with nothing written and the handle
+    /// still live; and the marked account answered *account not found* is
+    /// refused as every unmarked account is, so with its unmarked sibling
+    /// the wallet will not start, both accounts `TagUnresolved`, and the
+    /// refused open writes nothing either. Control: the same store with a
+    /// well-formed mark opens, account 0 awaiting balance.
+    ///
+    /// Not under Miri: it writes a real store.
+    #[cfg(not(miri))]
+    #[test]
+    fn a_malformed_awaiting_mark_names_no_account_and_add_refuses_to_extend_it() {
+        let master = Secret::new([7u8; SEED_LEN]);
+        let tag0 = Account::derive(&master, 0).tag();
+        let tag2 = Account::derive(&master, 2).tag();
+        let open_wallet = |dir: &std::path::Path| {
+            crate::wallet::Wallet::open(reopened(dir), crate::mesh::MeshClient::new(NothingFound), Some(&master))
+        };
+
+        let dir = store_with_mark("mark-control", &master, None);
+        let w = open_wallet(&dir).unwrap_or_else(|r| panic!("a store with a well-formed mark did not open: {r}"));
+        assert_eq!(
+            w.awaiting_balance().iter().map(|a| a.tag).collect::<Vec<_>>(),
+            vec![tag0],
+            "the control's marked account is not the one awaiting balance"
+        );
+        drop(w);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let tag1 = Account::derive(&master, 1).tag();
+        let (low, high) = if tag0 < tag1 { (tag0, tag1) } else { (tag1, tag0) };
+        let cases: [(&str, Vec<u8>, &str); 2] = [
+            ("short", [&tag0[..], &[0u8][..]].concat(), "awaiting-balance mark is not a whole number of tags"),
+            ("unsorted", [&high[..], &low[..]].concat(), "awaiting-balance mark is not strictly ascending"),
+        ];
+        for (name, bad, why) in cases {
+            let dir = store_with_mark(&format!("mark-{name}"), &master, Some(&bad));
+            let mut ks = reopened(&dir);
+            let on_disk = ks.wallet_meta_value(AWAITING_MARK).unwrap_or_else(|e| panic!("{e}")).map(<[u8]>::to_vec);
+            assert_eq!(on_disk, Some(bad.clone()), "premise: the {name} mark is not what the disk holds");
+            let generation = ks.generation().unwrap_or_else(|e| panic!("{e}"));
+
+            let cleared = ks.clear_awaiting(&[tag0]).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(cleared, Vec::<Tag>::new(), "a clearing over the {name} mark named an account");
+            let refused = ks.add_awaiting(Account::derive(&master, 2)).err();
+            assert!(
+                matches!(&refused, Some(Error::Corrupt { what, .. }) if *what == why),
+                "add over the {name} mark was not refused as {why:?}: {refused:?}"
+            );
+            assert_eq!(ks.generation().unwrap_or_else(|e| panic!("{e}")), generation, "the {name} mark's refusals wrote");
+            assert!(ks.view(&tag2).unwrap_or_else(|e| panic!("{e}")).is_none(), "the refused add stored its record");
+            drop(ks);
+
+            let refusal = match open_wallet(&dir) {
+                Ok(_) => panic!("the wallet opened over the {name} mark: its marked account was held as awaiting"),
+                Err(refusal) => refusal,
+            };
+            assert_eq!(refusal.accounts, 2, "the refusal over the {name} mark does not count both accounts");
+            assert!(
+                refusal.diverged.len() == 2
+                    && refusal.diverged.iter().all(|d| matches!(d, crate::recon::Divergence::TagUnresolved { .. })),
+                "over the {name} mark, the marked account was not refused as an unmarked one: {refusal}"
+            );
+
+            let ks = reopened(&dir);
+            assert_eq!(ks.generation().unwrap_or_else(|e| panic!("{e}")), generation, "the refused open over the {name} mark wrote");
+            let after = ks.wallet_meta_value(AWAITING_MARK).unwrap_or_else(|e| panic!("{e}")).map(<[u8]>::to_vec);
+            assert_eq!(after, Some(bad.clone()), "the {name} mark changed on disk");
+            drop(ks);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }
