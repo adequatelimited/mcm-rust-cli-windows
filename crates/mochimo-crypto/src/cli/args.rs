@@ -370,8 +370,8 @@ tawara -h | --help | help
                                            24-word phrase and shows it ONCE, or reads
                                            one you already have. Needs no chain
   add [--account <N>]                      store account N as new, before it is funded:
-                                           share its address now. The first balance or
-                                           status after the chain shows it makes it
+                                           share its address now. Once the chain shows
+                                           it, balance, or status for it, makes it
                                            ordinary. Only for an account never used
                                            anywhere; one that may have been used or
                                            funded is added by restore --account N.

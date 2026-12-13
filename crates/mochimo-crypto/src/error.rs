@@ -780,7 +780,8 @@ impl fmt::Display for Error {
                  this seed was used on another install, this wallet cannot tell. Its balance is \
                  not yet seen, and no operation acts on it until the chain shows it. Its \
                  destination is where it is funded (`address` prints it); once the chain shows the \
-                 account, the next `balance` or `status` makes it an ordinary one",
+                 account, the next `balance`, or `status` for that account, makes it an ordinary \
+                 one",
             ),
             // No account is marked, so funding one frees nothing: the other
             // metadata fills the section, and the route needs no mark.
@@ -800,7 +801,8 @@ impl fmt::Display for Error {
                  metadata, which holds the marks of {marked} account(s) stored as new and not yet \
                  shown by the chain beside anything else kept there, would pass its {}-byte cap. \
                  Nothing was written. Once the chain shows one of those accounts, the next \
-                 `balance` or `status` clears its mark, so funding one of them makes room; an \
+                 `balance`, or `status` for that account, clears its mark, so funding one of them \
+                 makes room; an \
                  account that has been used or funded is added with `restore --account N` \
                  instead, which stores no mark",
                 crate::keystore::format::MAX_META_SECTION

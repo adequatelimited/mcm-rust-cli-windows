@@ -52,16 +52,16 @@ fn added_upgrade(upgraded: Upgraded) -> String {
              stays version {to} while an account added here waits for the chain to show it, or while \
              anything else is kept in the wallet metadata, and until then an older build of this \
              wallet, one that reads version {from} and not {to}, will not open it. Once the chain \
-             shows an added account, the next `balance` or `status` clears that account's mark. \
-             Nothing was retyped and nothing needs to be."
+             shows an added account, the next `balance`, or `status` naming it, clears that \
+             account's mark. Nothing was retyped and nothing needs to be."
         ),
         Some(Upgrade { from, to }) if to > from && from < v4 => format!(
             "\n\nThis store is now format version {to}; it was version {from} until this command. It \
              stays version {to} while an account added here waits for the chain to show it, or while \
              anything else is kept in the wallet metadata, and until then an older build of this \
              wallet, one that reads version {v4} and not {to}, will not open it. Once the chain \
-             shows an added account, the next `balance` or `status` clears that account's mark, and \
-             when no wallet metadata is left the store is written as version {v4}, not {from}: an \
+             shows an added account, the next `balance`, or `status` naming it, clears that \
+             account's mark, and when no wallet metadata is left the store is written as version {v4}, not {from}: an \
              older build that reads version {from} and not {v4} will not open it again. Nothing was \
              retyped and nothing needs to be."
         ),
@@ -204,8 +204,8 @@ fn balance(accounts: &[AccountLine], awaiting: &[AwaitingBalance]) -> Report {
              chain -- the node answered \"account not found\", which is also its answer when a \
              lookup fails or when it serves another chain. If this seed was used on another \
              install, this wallet cannot tell. Its balance is not yet seen and is counted in no \
-             figure here, and no operation acts on it until the chain shows it; the next \
-             `balance` or `status` that sees it there makes it an ordinary account. `address` \
+             figure here, and no operation acts on it until the chain shows it; then the next \
+             `balance`, or `status` for that account, makes it an ordinary account. `address` \
              prints its destination.\n",
         );
     }
@@ -566,8 +566,8 @@ fn outcome(outcome: &Outcome) -> Report {
                  until the chain shows it.\n  address  {}\n\nThe first line is the DESTINATION to \
                  fund -- the form every Mochimo wallet takes. The indented `address` is the 40-byte \
                  entry the ledger will hold; it is not a destination. Once the chain shows the \
-                 account, the next `balance` or `status` clears its mark, and it is an ordinary \
-                 account from then on. Nothing was changed.",
+                 account, the next `balance`, or `status` for this account, clears its mark, and it \
+                 is an ordinary account from then on. Nothing was changed.",
                 hex_bytes(address)
             )),
         },
@@ -1839,8 +1839,8 @@ fn reconciled(
              \"account not found\" also arrives when a lookup fails or it serves another chain, \
              and if this seed was used on another install, this wallet cannot tell. The account's \
              destination is where it is funded -- `address 0x{}` prints it -- and once the chain \
-             shows it, the next `balance` or `status` makes it an ordinary account. Until then \
-             every acting command refuses it the same way.",
+             shows it, the next `balance`, or `status` for that account, makes it an ordinary \
+             account. Until then every acting command refuses it the same way.",
             hex_bytes(tag),
             hex_bytes(tag)
         )),

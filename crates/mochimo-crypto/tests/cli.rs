@@ -2491,6 +2491,9 @@ fn awaiting_pages_say_only_what_the_wallet_knows() {
     let r = cli::run(ks, absent(), &Command::Balance);
     assert_eq!(r.code, Code::Ok, "{}", r.text);
     check("the balance page", &r.text, &knows);
+    // `status` clears only the account it names, so each text that names
+    // it as a way to clear a mark says so.
+    assert_says(&r, "the next `balance`, or `status` for that account, makes it an ordinary account", "the balance page's footer");
     let row = r.text.lines().find(|l| l.starts_with(&tag_destination())).unwrap_or_else(|| panic!("no row:\n{}", r.text));
     assert!(row.contains("balance not yet seen") && row.ends_with("awaiting balance"), "the row: {row:?}");
     assert!(!row.contains("nanoMCM"), "the awaiting row prints a figure: {row:?}");
@@ -2500,6 +2503,7 @@ fn awaiting_pages_say_only_what_the_wallet_knows() {
     let r = cli::run(ks, absent(), &Command::Status { tag: TAG, scan_to: None });
     assert_eq!(r.code, Code::Ok, "{}", r.text);
     check("the status page", &r.text, &knows);
+    assert_says(&r, "the next `balance`, or `status` for this account, clears its mark", "the status page");
     assert_says(&r, "balance  not yet seen", "the status page's balance line");
 
     // An acting command: the named refusal.
